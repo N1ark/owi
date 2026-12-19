@@ -66,10 +66,15 @@ let assume_no_check condition = add_already_checked_condition_to_pc condition
 
 let select_inner ~with_breadcrumbs (condition : Symbolic_boolean.t)
   ~instr_counter_true ~instr_counter_false =
+  Solver_opt.Stats.incr Solver_opt.Stats.select_calls;
   let condition = Smtml.Typed.simplify condition in
   match Smtml.Typed.view condition with
-  | Val True -> return true
-  | Val False -> return false
+  | Val True ->
+    Solver_opt.Stats.incr Solver_opt.Stats.trivially_resolved;
+    return true
+  | Val False ->
+    Solver_opt.Stats.incr Solver_opt.Stats.trivially_resolved;
+    return false
   | _ ->
     let branch condition final_value priority =
       let* () =

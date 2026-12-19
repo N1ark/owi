@@ -32,40 +32,114 @@ let dls_key =
 
 let[@inline] get_current () = Domain.DLS.get dls_key
 
-let cache = Smtml.Cache.Strong.create 64
-
-let cache_mutex = Mutex.create ()
-
 let check pc condition =
-  let query = Smtml.Expr.Set.add (Smtml.Typed.Unsafe.unwrap condition) pc in
-  let cached =
-    Mutex.protect cache_mutex (fun () ->
-      match Smtml.Cache.Strong.find_opt cache query with
-      | Some sat -> Some sat
-      | None -> (
-        let neg_query =
-          let neg_condition = Smtml.Typed.Bool.not condition in
-          Smtml.Expr.Set.add (Smtml.Typed.Unsafe.unwrap neg_condition) pc
-        in
-        match Smtml.Cache.Strong.find_opt cache neg_query with
-        | Some `Unsat ->
-          (* this is an optimisation under the assumption that the PC is always SAT (i.e. we are performing eager pruning), in such a case, when a branch is unsat, we don't have to check the reachability of the other's branch negation, because it is always going to be SAT. *)
-          Some `Sat
-        | None | Some _ ->
-          (* we can't deduce anything *)
-          None ) )
-  in
-  match cached with
-  | Some sat -> sat
-  | None ->
-    (* there was nothing useful in the cache and we have to make the check for real! *)
-    let (S (solver_module, s)) = get_current () in
-    let module Solver = (val solver_module) in
-    let sat = Solver.check_set s query in
-    Mutex.protect cache_mutex (fun () ->
-      (* using `add` is better than `replace` because it avoid comparing the set again which might be huge! *)
-      Smtml.Cache.Strong.add cache query sat );
+  let open Solver_opt in
+  Stats.incr Stats.check_sat_calls;
+  let orig_cond = Smtml.Typed.Unsafe.unwrap condition in
+  let store_all sat =
+    Query_cache.store_exact pc orig_cond sat;
+    Query_cache.store_alpha pc orig_cond sat;
     sat
+  in
+  (* 1. Trivially constant condition *)
+  match Smtml.Expr.view orig_cond with
+  | Val True ->
+    Stats.incr Stats.trivially_resolved;
+    `Sat
+  | Val False ->
+    Stats.incr Stats.trivially_resolved;
+    `Unsat
+  | _ -> (
+    (* 2. S7 Exact / stock 64-entry cache (and neg_query = Unsat => Sat) *)
+    match Query_cache.lookup_exact pc orig_cond with
+    | Some sat -> sat
+    | None -> (
+      (* 3. S9 Contextual simplification *)
+      let after_ctx =
+        if Config.opt_ctx_simp then
+          match Ctx_simp.check pc orig_cond with
+          | (`Sat | `Unsat) as r ->
+            Stats.incr Stats.ctx_simp_resolved;
+            `Done (store_all r)
+          | `Simplified c' -> `Cont c'
+        else `Cont orig_cond
+      in
+      match after_ctx with
+      | `Done sat -> sat
+      | `Cont cond1 -> (
+        (* 4. S4b Equality union-find & substitution *)
+        let after_eq =
+          if Config.opt_eq then
+            match Eq_domain.check pc cond1 with
+            | (`Sat | `Unsat) as r ->
+              Stats.incr Stats.eq_resolved;
+              `Done (store_all r)
+            | `Simplified c' -> `Cont c'
+          else `Cont cond1
+        in
+        match after_eq with
+        | `Done sat -> sat
+        | `Cont cond2 -> (
+          (* 5. S4a Sound fixed-width BV interval + hole domain *)
+          let after_iv =
+            if Config.opt_interval then
+              match Interval_domain.check pc cond2 with
+              | (`Sat | `Unsat) as r ->
+                Stats.incr Stats.interval_resolved;
+                `Done (store_all r)
+              | `Unknown iv_env -> `Cont (Some iv_env)
+            else `Cont None
+          in
+          match after_iv with
+          | `Done sat -> sat
+          | `Cont iv_env -> (
+            (* 6. S7 Alpha-renaming canonical query cache *)
+            match Query_cache.lookup_alpha pc orig_cond with
+            | Some sat ->
+              Query_cache.store_exact pc orig_cond sat;
+              sat
+            | None -> (
+              let query = Smtml.Expr.Set.add cond2 pc in
+              (* 7. G2 Cex-cache concrete model evaluation *)
+              if Config.opt_cex_cache && Concrete_eval.try_cex_cache query then begin
+                Stats.incr Stats.cex_cache_hits;
+                store_all `Sat
+              end
+              else
+                (* 8. S8 Trivial / interval-guided concrete model pre-check *)
+                let trivial_hit =
+                  if Config.opt_trivial then
+                    match Concrete_eval.try_trivial_models ?iv_env query with
+                    | Some m ->
+                      if Config.opt_cex_cache then Concrete_eval.record_model m;
+                      Stats.incr Stats.trivial_model_sat;
+                      true
+                    | None -> false
+                  else false
+                in
+                if trivial_hit then store_all `Sat
+                else begin
+                  (* 9. Real SMT solver call *)
+                  let (S (solver_module, s)) = get_current () in
+                  let module Solver = (val solver_module) in
+                  Stats.incr Stats.smt_check_calls;
+                  let sat =
+                    Stats.time_smt (fun () -> Solver.check_set s query)
+                  in
+                  ( match sat with
+                  | `Sat when Config.opt_cex_cache -> (
+                    let symbols = Smtml.Expr.Set.get_symbols query in
+                    if List.length symbols <= 8 then
+                      try
+                        match
+                          Stats.time_smt (fun () -> Solver.model ~symbols s)
+                        with
+                        | Some m -> Concrete_eval.record_model m
+                        | None -> ()
+                      with _ -> () )
+                  | _ -> () );
+                  store_all sat
+                end ) ) ) ) ) )
 
 let model_of_path_condition ~path_condition : Smtml.Model.t Option.t =
   let exception Unknown in
@@ -76,8 +150,14 @@ let model_of_path_condition ~path_condition : Smtml.Model.t Option.t =
     let models =
       List.map
         (fun pc ->
-          match Solver.get_sat_model s pc with
-          | `Model model -> model
+          Solver_opt.Stats.incr Solver_opt.Stats.smt_model_calls;
+          match
+            Solver_opt.Stats.time_smt (fun () -> Solver.get_sat_model s pc)
+          with
+          | `Model model ->
+            if Solver_opt.Config.opt_cex_cache then
+              Solver_opt.Concrete_eval.record_model model;
+            model
           | `Unknown ->
             (* it can happen if the solver is interrupted, otherwise it is an error, we raise, so the function can return an option that will be handled by the called *)
             raise Unknown
@@ -96,7 +176,15 @@ let model_of_set ~symbol_scopes ~set =
   let (S (solver_module, s)) = get_current () in
   let module Solver = (val solver_module) in
   let symbols = Symbol_scope.only_symbols symbol_scopes in
-  Solver.get_sat_model ~symbols s set
+  Solver_opt.Stats.incr Solver_opt.Stats.smt_model_calls;
+  let res =
+    Solver_opt.Stats.time_smt (fun () -> Solver.get_sat_model ~symbols s set)
+  in
+  ( match res with
+  | `Model m when Solver_opt.Config.opt_cex_cache ->
+    Solver_opt.Concrete_eval.record_model m
+  | _ -> () );
+  res
 
 let empty_stats = Smtml.Statistics.Map.empty
 
@@ -137,19 +225,17 @@ let get_all_stats ~wait_for_all_domains =
           Smtml.Statistics.merge stats stats_acc )
         empty_stats solvers
     in
-    Mutex.protect cache_mutex (fun () ->
-      let hits = Smtml.Cache.Strong.hits cache in
-      let misses = Smtml.Cache.Strong.misses cache in
-      let total = hits + misses in
-      if total = 0 then stats
-      else
-        let hits_ratio =
-          if hits = 0 then 0.
-          else Float.of_int hits /. Float.of_int total *. 100.
-        in
-        Smtml.Statistics.Map.add "cache hits" (`Int hits) stats
-        |> Smtml.Statistics.Map.add "cache misses" (`Int misses)
-        |> Smtml.Statistics.Map.add "cache hits ratio" (`Float hits_ratio) )
+    let hits, misses = Solver_opt.Query_cache.cache_stats () in
+    let total = hits + misses in
+    if total = 0 then stats
+    else
+      let hits_ratio =
+        if hits = 0 then 0.
+        else Float.of_int hits /. Float.of_int total *. 100.
+      in
+      Smtml.Statistics.Map.add "cache hits" (`Int hits) stats
+      |> Smtml.Statistics.Map.add "cache misses" (`Int misses)
+      |> Smtml.Statistics.Map.add "cache hits ratio" (`Float hits_ratio)
   end
 
 let pp_stats = Smtml.Statistics.pp

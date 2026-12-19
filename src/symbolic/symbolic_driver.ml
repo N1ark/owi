@@ -57,6 +57,7 @@ let run ~exploration_strategy ~workers ~no_worker_isolation ~no_stop_at_failure
   let path_count = Atomic.make 0 in
   (* A timeout is not a bug: it means the exploration is incomplete. *)
   let timed_out = Atomic.make false in
+  let wall_counter = Mtime_clock.counter () in
   let time_before = (Unix.times ()).tms_utime in
   let module Scheduler =
     ( val Symbolic_parameters.Exploration_strategy.to_work_ds_module ~seed
@@ -199,6 +200,13 @@ let run ~exploration_strategy ~workers ~no_worker_isolation ~no_stop_at_failure
          otherwise it makes performances very bad *)
     wait_for_all_domains ()
   end;
+
+  let total_time_s =
+    Prelude.Int64.to_float
+      (Mtime.Span.to_uint64_ns (Mtime_clock.count wall_counter))
+    /. 1_000_000_000.0
+  in
+  Solver_opt.Stats.dump ~total_time_s ~path_count:(Atomic.get path_count);
 
   Log.info (fun m -> m "Completed paths: %d" (Atomic.get path_count));
 

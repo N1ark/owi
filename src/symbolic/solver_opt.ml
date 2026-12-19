@@ -1,0 +1,1473 @@
+(* SPDX-License-Identifier: AGPL-3.0-or-later *)
+(* Soteria-style solver-layer optimizations & funnel instrumentation for Owi. *)
+
+module Expr = Smtml.Expr
+module Value = Smtml.Value
+module Ty = Smtml.Ty
+module Symbol = Smtml.Symbol
+module Bitvector = Smtml.Bitvector
+module Binder = Smtml.Binder
+module Eval = Smtml.Eval
+module Cache = Smtml.Cache
+
+module Config = struct
+  let env_flag ?(default = false) name =
+    match Unix.getenv name with
+    | exception Not_found -> default
+    | "1" | "true" | "TRUE" | "yes" -> true
+    | "0" | "false" | "FALSE" | "no" | "" -> false
+    | _ -> default
+
+  let opt_raw = env_flag "OWI_OPT_RAW"
+
+  let opt_no_cache = opt_raw || env_flag "OWI_OPT_NO_CACHE"
+
+  let opt_full = (not opt_raw) && env_flag "OWI_OPT_FULL"
+
+  let opt_cache =
+    (not opt_no_cache) && env_flag ~default:opt_full "OWI_OPT_CACHE"
+
+  let opt_alpha_cache =
+    (not opt_no_cache) && env_flag ~default:opt_full "OWI_OPT_ALPHA_CACHE"
+
+  let opt_eq = (not opt_raw) && env_flag ~default:opt_full "OWI_OPT_EQ"
+
+  let opt_interval =
+    (not opt_raw) && env_flag ~default:opt_full "OWI_OPT_INTERVAL"
+
+  let opt_ctx_simp =
+    (not opt_raw) && env_flag ~default:opt_full "OWI_OPT_CTX_SIMP"
+
+  let opt_trivial =
+    (not opt_raw) && env_flag ~default:opt_full "OWI_OPT_TRIVIAL"
+
+  let opt_cex_cache =
+    (not opt_raw) && env_flag ~default:opt_full "OWI_OPT_CEX_CACHE"
+
+  let stats_file =
+    match Unix.getenv "OWI_STATS_FILE" with
+    | exception Not_found -> None
+    | "" -> None
+    | s -> Some s
+end
+
+module Stats = struct
+  let select_calls = Atomic.make 0
+
+  let trivially_resolved = Atomic.make 0
+
+  let check_sat_calls = Atomic.make 0
+
+  let ctx_simp_resolved = Atomic.make 0
+
+  let eq_resolved = Atomic.make 0
+
+  let interval_resolved = Atomic.make 0
+
+  let exact_cache_hits = Atomic.make 0
+
+  let alpha_cache_hits = Atomic.make 0
+
+  let neg_unsat_hits = Atomic.make 0
+
+  let cex_cache_hits = Atomic.make 0
+
+  let trivial_model_sat = Atomic.make 0
+
+  let smt_check_calls = Atomic.make 0
+
+  let smt_model_calls = Atomic.make 0
+
+  let smt_time_ns = Atomic.make 0L
+
+  let[@inline] incr r = Atomic.incr r
+
+  let add_smt_ns ns =
+    let rec loop () =
+      let old = Atomic.get smt_time_ns in
+      if Atomic.compare_and_set smt_time_ns old (Prelude.Int64.add old ns) then ()
+      else loop ()
+    in
+    loop ()
+
+  let time_smt f =
+    let c = Mtime_clock.counter () in
+    Fun.protect f ~finally:(fun () ->
+      let span = Mtime_clock.count c in
+      add_smt_ns (Mtime.Span.to_uint64_ns span) )
+
+  let dump ~total_time_s ~path_count =
+    match Config.stats_file with
+    | None -> ()
+    | Some path ->
+      let ctx_simp = Atomic.get ctx_simp_resolved in
+      let eq = Atomic.get eq_resolved in
+      let iv = Atomic.get interval_resolved in
+      let ctx_resolved = ctx_simp + eq + iv in
+      let exact = Atomic.get exact_cache_hits in
+      let alpha = Atomic.get alpha_cache_hits in
+      let neg_u = Atomic.get neg_unsat_hits in
+      let cache_hits = exact + alpha + neg_u in
+      let smt_chk = Atomic.get smt_check_calls in
+      let smt_mod = Atomic.get smt_model_calls in
+      let smt_calls = smt_chk + smt_mod in
+      let smt_time_s =
+        Prelude.Int64.to_float (Atomic.get smt_time_ns) /. 1_000_000_000.0
+      in
+      let json =
+        `Assoc
+          [ ("select_calls", `Int (Atomic.get select_calls))
+          ; ("check_sat_calls", `Int (Atomic.get check_sat_calls))
+          ; ("trivially_resolved", `Int (Atomic.get trivially_resolved))
+          ; ("ctx_resolved", `Int ctx_resolved)
+          ; ("ctx_simp_resolved", `Int ctx_simp)
+          ; ("eq_resolved", `Int eq)
+          ; ("interval_resolved", `Int iv)
+          ; ("trivial_model_sat", `Int (Atomic.get trivial_model_sat))
+          ; ("cex_cache_hits", `Int (Atomic.get cex_cache_hits))
+          ; ("cache_hits", `Int cache_hits)
+          ; ("exact_cache_hits", `Int exact)
+          ; ("alpha_cache_hits", `Int alpha)
+          ; ("neg_unsat_hits", `Int neg_u)
+          ; ("smt_calls", `Int smt_calls)
+          ; ("smt_check_calls", `Int smt_chk)
+          ; ("smt_model_calls", `Int smt_mod)
+          ; ("smt_time_s", `Float smt_time_s)
+          ; ("total_time_s", `Float total_time_s)
+          ; ("path_count", `Int path_count)
+          ]
+      in
+      Yojson.Basic.to_file path json
+end
+
+(* -------------------------------------------------------------------------- *)
+(* Common helpers                                                             *)
+(* -------------------------------------------------------------------------- *)
+
+let rec flatten_and (e : Expr.t) (acc : Expr.t list) : Expr.t list =
+  match Expr.view e with
+  | Binop (Ty_bool, And, a, b) -> flatten_and a (flatten_and b acc)
+  | Naryop (Ty_bool, Logand, es) ->
+    List.fold_left (fun acc x -> flatten_and x acc) acc es
+  | Val True -> acc
+  | _ -> e :: acc
+
+let flatten_set (pc : Expr.Set.t) : Expr.t list =
+  Expr.Set.fold (fun e acc -> flatten_and e acc) pc []
+
+let expr_true = Expr.value Value.True
+
+let expr_false = Expr.value Value.False
+
+let[@inline] negate_bool (e : Expr.t) : Expr.t = Expr.unop Ty.Ty_bool Not e
+
+let[@inline] expr_and (a : Expr.t) (b : Expr.t) : Expr.t =
+  Expr.binop Ty.Ty_bool And a b
+
+let[@inline] expr_or (a : Expr.t) (b : Expr.t) : Expr.t =
+  Expr.binop Ty.Ty_bool Or a b
+
+let[@inline] is_non_fp_expr (e : Expr.t) : bool =
+  match Expr.return_type e with Ty.Ty_fp _ | Ty.Ty_real -> false | _ -> true
+
+(* -------------------------------------------------------------------------- *)
+(* S9: Contextual Simplification under PC                                     *)
+(* -------------------------------------------------------------------------- *)
+
+module Ctx_simp = struct
+  let check (pc : Expr.Set.t) (cond : Expr.t) :
+    [ `Sat | `Unsat | `Simplified of Expr.t ] =
+    let facts_list = flatten_set pc in
+    let facts =
+      List.fold_left (fun s e -> Expr.Set.add e s) Expr.Set.empty facts_list
+    in
+    let neg_facts =
+      List.fold_left
+        (fun s e ->
+          match Expr.return_type e with
+          | Ty.Ty_bool -> Expr.Set.add (negate_bool e) s
+          | _ -> s )
+        Expr.Set.empty facts_list
+    in
+    let is_known_true e = Expr.Set.mem e facts in
+    let is_known_false e = Expr.Set.mem e neg_facts in
+    if is_known_true cond then `Sat
+    else if is_known_false cond then `Unsat
+    else if Expr.Set.mem (negate_bool cond) facts then `Unsat
+    else
+      let memo : (int, Expr.t) Hashtbl.t = Hashtbl.create 64 in
+      let rec rewrite (e : Expr.t) : Expr.t =
+        let h = Expr.hash e in
+        match Hashtbl.find_opt memo h with
+        | Some r -> r
+        | None ->
+          let r =
+            if is_known_true e then expr_true
+            else if is_known_false e then expr_false
+            else
+              match Expr.view e with
+              | Val _ | Symbol _ | Ptr _ | Binder _ | List _ | App _ -> e
+              | Unop (Ty_bool, Not, a) ->
+                let a' = rewrite a in
+                if Expr.equal a a' then e else negate_bool a'
+              | Unop (ty, op, a) ->
+                let a' = rewrite a in
+                if Expr.equal a a' then e else Expr.unop ty op a'
+              | Binop (Ty_bool, And, a, b) -> (
+                let a' = rewrite a in
+                match Expr.view a' with
+                | Val False -> expr_false
+                | Val True -> rewrite b
+                | _ ->
+                  let b' = rewrite b in
+                  if Expr.equal a a' && Expr.equal b b' then e
+                  else expr_and a' b' )
+              | Binop (Ty_bool, Or, a, b) -> (
+                let a' = rewrite a in
+                match Expr.view a' with
+                | Val True -> expr_true
+                | Val False -> rewrite b
+                | _ ->
+                  let b' = rewrite b in
+                  if Expr.equal a a' && Expr.equal b b' then e
+                  else expr_or a' b' )
+              | Binop (ty, op, a, b) ->
+                let a' = rewrite a in
+                let b' = rewrite b in
+                if Expr.equal a a' && Expr.equal b b' then e
+                else Expr.binop ty op a' b'
+              | Triop (ty, Ite, c, t, f) -> (
+                let c' = rewrite c in
+                match Expr.view c' with
+                | Val True -> rewrite t
+                | Val False -> rewrite f
+                | _ ->
+                  let t' = rewrite t in
+                  let f' = rewrite f in
+                  if Expr.equal c c' && Expr.equal t t' && Expr.equal f f' then e
+                  else Expr.triop ty Ite c' t' f' )
+              | Triop (ty, op, a, b, c) ->
+                let a' = rewrite a in
+                let b' = rewrite b in
+                let c' = rewrite c in
+                if Expr.equal a a' && Expr.equal b b' && Expr.equal c c' then e
+                else Expr.triop ty op a' b' c'
+              | Relop (ty, op, a, b) ->
+                let a' = rewrite a in
+                let b' = rewrite b in
+                if Expr.equal a a' && Expr.equal b b' then e
+                else Expr.relop ty op a' b'
+              | Cvtop (ty, op, a) ->
+                let a' = rewrite a in
+                if Expr.equal a a' then e else Expr.cvtop ty op a'
+              | Naryop (ty, op, es) ->
+                let es' = List.map rewrite es in
+                if List.equal Expr.equal es es' then e else Expr.naryop ty op es'
+              | Extract (a, high, low) ->
+                let a' = rewrite a in
+                if Expr.equal a a' then e else Expr.extract a' ~high ~low
+              | Concat (a, b) ->
+                let a' = rewrite a in
+                let b' = rewrite b in
+                if Expr.equal a a' && Expr.equal b b' then e
+                else Expr.concat a' b'
+          in
+          Hashtbl.replace memo h r;
+          r
+      in
+      let cond' = rewrite cond in
+      match Expr.view cond' with
+      | Val True -> `Sat
+      | Val False -> `Unsat
+      | _ ->
+        if is_known_true cond' then `Sat
+        else if is_known_false cond' then `Unsat
+        else `Simplified cond'
+end
+
+(* -------------------------------------------------------------------------- *)
+(* S4b: Equality Union-Find & Substitution Domain                             *)
+(* -------------------------------------------------------------------------- *)
+
+module Eq_domain = struct
+  type uf =
+    { parent : (int, int) Hashtbl.t
+    ; rep : (int, Expr.t) Hashtbl.t
+    ; neqs : (int * int) list ref
+    ; mutable unsat : bool
+    }
+
+  let create () =
+    { parent = Hashtbl.create 64
+    ; rep = Hashtbl.create 64
+    ; neqs = ref []
+    ; unsat = false
+    }
+
+  let[@inline] is_val (e : Expr.t) =
+    match Expr.view e with Val _ -> true | _ -> false
+
+  let[@inline] is_sym (e : Expr.t) =
+    match Expr.view e with Symbol _ -> true | _ -> false
+
+  let rank_expr (e : Expr.t) =
+    if is_val e then 0 else if is_sym e then 1 else 2
+
+  let rec find_id uf id =
+    match Hashtbl.find_opt uf.parent id with
+    | None -> id
+    | Some p ->
+      if p = id then id
+      else
+        let r = find_id uf p in
+        Hashtbl.replace uf.parent id r;
+        r
+
+  let ensure uf (e : Expr.t) =
+    let id = Expr.hash e in
+    if not (Hashtbl.mem uf.rep id) then begin
+      Hashtbl.replace uf.parent id id;
+      Hashtbl.replace uf.rep id e
+    end;
+    find_id uf id
+
+  let find uf (e : Expr.t) : Expr.t =
+    let id = Expr.hash e in
+    if not (Hashtbl.mem uf.rep id) then e
+    else
+      let r = find_id uf id in
+      match Hashtbl.find_opt uf.rep r with Some e' -> e' | None -> e
+
+  let union uf (a : Expr.t) (b : Expr.t) =
+    if not (is_non_fp_expr a && is_non_fp_expr b) then ()
+    else
+      let ra = ensure uf a in
+      let rb = ensure uf b in
+      if ra = rb then ()
+      else
+        let ea =
+          match Hashtbl.find_opt uf.rep ra with
+          | Some e -> e
+          | None -> assert false
+        in
+        let eb =
+          match Hashtbl.find_opt uf.rep rb with
+          | Some e -> e
+          | None -> assert false
+        in
+        match (Expr.view ea, Expr.view eb) with
+        | Val v1, Val v2 ->
+          if not (Value.equal v1 v2) then uf.unsat <- true
+        | _ ->
+          let keep_a =
+            let r1 = rank_expr ea and r2 = rank_expr eb in
+            if r1 <> r2 then r1 < r2 else ra < rb
+          in
+          if keep_a then Hashtbl.replace uf.parent rb ra
+          else Hashtbl.replace uf.parent ra rb
+
+  let add_neq uf a b =
+    if is_non_fp_expr a && is_non_fp_expr b then
+      let ra = ensure uf a in
+      let rb = ensure uf b in
+      if ra = rb then uf.unsat <- true else uf.neqs := (ra, rb) :: !(uf.neqs)
+
+  let add_fact uf (e : Expr.t) =
+    match Expr.view e with
+    | Val False -> uf.unsat <- true
+    | Relop (_, Eq, a, b) -> union uf a b
+    | Relop (_, Ne, a, b) -> add_neq uf a b
+    | Unop (Ty_bool, Not, inner) -> (
+      match Expr.view inner with
+      | Relop (_, Eq, a, b) -> add_neq uf a b
+      | Relop (_, Ne, a, b) -> union uf a b
+      | Symbol _ -> union uf inner expr_false
+      | _ -> () )
+    | Symbol _ -> union uf e expr_true
+    | _ -> ()
+
+  let check_neqs uf =
+    if uf.unsat then true
+    else
+      List.exists
+        (fun (a, b) -> find_id uf a = find_id uf b)
+        !(uf.neqs)
+
+  let has_neq uf a b =
+    let ra = find_id uf (Expr.hash a) in
+    let rb = find_id uf (Expr.hash b) in
+    List.exists
+      (fun (x, y) ->
+        let rx = find_id uf x and ry = find_id uf y in
+        (rx = ra && ry = rb) || (rx = rb && ry = ra) )
+      !(uf.neqs)
+
+  let subst_expr uf (e : Expr.t) : Expr.t =
+    let memo : (int, Expr.t) Hashtbl.t = Hashtbl.create 64 in
+    let rec go (e : Expr.t) : Expr.t =
+      let h = Expr.hash e in
+      match Hashtbl.find_opt memo h with
+      | Some r -> r
+      | None ->
+        let rep = find uf e in
+        let r =
+          if (not (Expr.equal rep e)) && rank_expr rep <= 1 then rep
+          else
+            match Expr.view e with
+            | Val _ | Symbol _ | Ptr _ | Binder _ | List _ | App _ -> rep
+            | Unop (ty, op, a) ->
+              let a' = go a in
+              if Expr.equal a a' then e else Expr.unop ty op a'
+            | Binop (ty, op, a, b) ->
+              let a' = go a and b' = go b in
+              if Expr.equal a a' && Expr.equal b b' then e
+              else Expr.binop ty op a' b'
+            | Triop (ty, op, a, b, c) ->
+              let a' = go a and b' = go b and c' = go c in
+              if Expr.equal a a' && Expr.equal b b' && Expr.equal c c' then e
+              else Expr.triop ty op a' b' c'
+            | Relop (ty, op, a, b) ->
+              let a' = go a and b' = go b in
+              if Expr.equal a a' && Expr.equal b b' then e
+              else Expr.relop ty op a' b'
+            | Cvtop (ty, op, a) ->
+              let a' = go a in
+              if Expr.equal a a' then e else Expr.cvtop ty op a'
+            | Naryop (ty, op, es) ->
+              let es' = List.map go es in
+              if List.equal Expr.equal es es' then e else Expr.naryop ty op es'
+            | Extract (a, high, low) ->
+              let a' = go a in
+              if Expr.equal a a' then e else Expr.extract a' ~high ~low
+            | Concat (a, b) ->
+              let a' = go a and b' = go b in
+              if Expr.equal a a' && Expr.equal b b' then e
+              else Expr.concat a' b'
+        in
+        Hashtbl.replace memo h r;
+        r
+    in
+    go e
+
+  let check (pc : Expr.Set.t) (cond : Expr.t) :
+    [ `Sat | `Unsat | `Simplified of Expr.t ] =
+    let uf = create () in
+    List.iter (add_fact uf) (flatten_set pc);
+    if check_neqs uf then `Unsat
+    else
+      let direct =
+        match Expr.view cond with
+        | Relop (_, Eq, a, b) when is_non_fp_expr a && is_non_fp_expr b ->
+          let fa = find uf a and fb = find uf b in
+          if Expr.equal fa fb then Some `Sat
+          else
+            ( match (Expr.view fa, Expr.view fb) with
+            | Val v1, Val v2 ->
+              Some (if Value.equal v1 v2 then `Sat else `Unsat)
+            | _ -> if has_neq uf a b then Some `Unsat else None )
+        | Relop (_, Ne, a, b) when is_non_fp_expr a && is_non_fp_expr b ->
+          let fa = find uf a and fb = find uf b in
+          if Expr.equal fa fb then Some `Unsat
+          else
+            ( match (Expr.view fa, Expr.view fb) with
+            | Val v1, Val v2 ->
+              Some (if Value.equal v1 v2 then `Unsat else `Sat)
+            | _ -> if has_neq uf a b then Some `Sat else None )
+        | _ -> None
+      in
+      match direct with
+      | Some res -> res
+      | None -> (
+        let cond' = subst_expr uf cond in
+        match Expr.view cond' with
+        | Val True -> `Sat
+        | Val False -> `Unsat
+        | _ ->
+          (* Also check if adding cond' conjuncts directly contradicts uf *)
+          List.iter (add_fact uf) (flatten_and cond' []);
+          if check_neqs uf then `Unsat else `Simplified cond' )
+end
+
+(* -------------------------------------------------------------------------- *)
+(* S4a: Sound Fixed-Width BV Interval + Disequality-Hole Domain               *)
+(* -------------------------------------------------------------------------- *)
+
+module Interval_domain = struct
+  type iv =
+    { w : int
+    ; u_lo : Z.t
+    ; u_hi : Z.t
+    ; s_lo : Z.t
+    ; s_hi : Z.t
+    ; neq : Z.t list (* excluded unsigned values, capped at 16 *)
+    }
+
+  let pow2_cache : Z.t array = Array.init 130 (fun n -> Z.shift_left Z.one n)
+
+  let[@inline] pow2 n =
+    if n >= 0 && n < 130 then Array.unsafe_get pow2_cache n
+    else Z.shift_left Z.one n
+
+  let[@inline] full_of w = pow2 w
+
+  let[@inline] half_of w = pow2 (w - 1)
+
+  let[@inline] u_max w = Z.pred (full_of w)
+
+  let[@inline] s_min w = Z.neg (half_of w)
+
+  let[@inline] s_max w = Z.pred (half_of w)
+
+  let[@inline] to_unsigned w z = Z.logand z (u_max w)
+
+  let[@inline] to_signed w u =
+    if Z.geq u (half_of w) then Z.sub u (full_of w) else u
+
+  let top w =
+    { w
+    ; u_lo = Z.zero
+    ; u_hi = u_max w
+    ; s_lo = s_min w
+    ; s_hi = s_max w
+    ; neq = []
+    }
+
+  let singleton w u =
+    let u = to_unsigned w u in
+    let s = to_signed w u in
+    { w; u_lo = u; u_hi = u; s_lo = s; s_hi = s; neq = [] }
+
+  let mem_z z xs = List.exists (Z.equal z) xs
+
+  let tighten (iv : iv) : iv option =
+    let w = iv.w in
+    let half = half_of w in
+    let full = full_of w in
+    let u_lo = ref iv.u_lo in
+    let u_hi = ref iv.u_hi in
+    let s_lo = ref iv.s_lo in
+    let s_hi = ref iv.s_hi in
+    let neq = iv.neq in
+    let rec loop iter =
+      if iter > 4 then ()
+      else begin
+        let old_u_lo = !u_lo
+        and old_u_hi = !u_hi
+        and old_s_lo = !s_lo
+        and old_s_hi = !s_hi in
+        (* Signed -> Unsigned *)
+        if Z.geq !s_lo Z.zero then begin
+          if Z.gt !s_lo !u_lo then u_lo := !s_lo;
+          if Z.lt !s_hi !u_hi then u_hi := !s_hi
+        end
+        else if Z.lt !s_hi Z.zero then begin
+          let lo = Z.add !s_lo full and hi = Z.add !s_hi full in
+          if Z.gt lo !u_lo then u_lo := lo;
+          if Z.lt hi !u_hi then u_hi := hi
+        end;
+        (* Unsigned -> Signed *)
+        if Z.lt !u_hi half then begin
+          if Z.gt !u_lo !s_lo then s_lo := !u_lo;
+          if Z.lt !u_hi !s_hi then s_hi := !u_hi
+        end
+        else if Z.geq !u_lo half then begin
+          let lo = Z.sub !u_lo full and hi = Z.sub !u_hi full in
+          if Z.gt lo !s_lo then s_lo := lo;
+          if Z.lt hi !s_hi then s_hi := hi
+        end;
+        (* Trim neq holes at boundaries *)
+        while Z.leq !u_lo !u_hi && mem_z !u_lo neq do
+          u_lo := Z.succ !u_lo
+        done;
+        while Z.leq !u_lo !u_hi && mem_z !u_hi neq do
+          u_hi := Z.pred !u_hi
+        done;
+        while Z.leq !s_lo !s_hi && mem_z (to_unsigned w !s_lo) neq do
+          s_lo := Z.succ !s_lo
+        done;
+        while Z.leq !s_lo !s_hi && mem_z (to_unsigned w !s_hi) neq do
+          s_hi := Z.pred !s_hi
+        done;
+        if
+          Z.equal !u_lo old_u_lo && Z.equal !u_hi old_u_hi
+          && Z.equal !s_lo old_s_lo && Z.equal !s_hi old_s_hi
+        then ()
+        else loop (iter + 1)
+      end
+    in
+    loop 0;
+    if Z.gt !u_lo !u_hi || Z.gt !s_lo !s_hi then None
+    else Some { w; u_lo = !u_lo; u_hi = !u_hi; s_lo = !s_lo; s_hi = !s_hi; neq }
+
+  let meet a b : iv option =
+    let neq =
+      List.fold_left
+        (fun acc z ->
+          if mem_z z acc || List.length acc >= 16 then acc else z :: acc )
+        a.neq b.neq
+    in
+    tighten
+      { w = a.w
+      ; u_lo = Z.max a.u_lo b.u_lo
+      ; u_hi = Z.min a.u_hi b.u_hi
+      ; s_lo = Z.max a.s_lo b.s_lo
+      ; s_hi = Z.min a.s_hi b.s_hi
+      ; neq
+      }
+
+  let join a b : iv =
+    { w = a.w
+    ; u_lo = Z.min a.u_lo b.u_lo
+    ; u_hi = Z.max a.u_hi b.u_hi
+    ; s_lo = Z.min a.s_lo b.s_lo
+    ; s_hi = Z.max a.s_hi b.s_hi
+    ; neq = List.filter (fun z -> mem_z z b.neq) a.neq
+    }
+
+  let bv_width_of (e : Expr.t) : int option =
+    match Expr.return_type e with Ty.Ty_bitv w when w > 0 -> Some w | _ -> None
+
+  type env =
+    { map : (int, iv) Hashtbl.t
+    ; mutable unsat : bool
+    }
+
+  let create_env () = { map = Hashtbl.create 64; unsat = false }
+
+  let copy_env env = { map = Hashtbl.copy env.map; unsat = env.unsat }
+
+  let get_raw env e w =
+    match Hashtbl.find_opt env.map (Expr.hash e) with
+    | Some iv -> iv
+    | None -> top w
+
+  let set_iv env e iv =
+    let h = Expr.hash e in
+    match Hashtbl.find_opt env.map h with
+    | None -> (
+      match tighten iv with
+      | None -> env.unsat <- true
+      | Some iv' -> Hashtbl.replace env.map h iv' )
+    | Some old -> (
+      match meet old iv with
+      | None -> env.unsat <- true
+      | Some iv' -> Hashtbl.replace env.map h iv' )
+
+  let rec eval_iv env (e : Expr.t) : iv option =
+    match Expr.view e with
+    | Val (Bitv bv) ->
+      let w = Bitvector.numbits bv in
+      if w > 0 then Some (singleton w (Bitvector.view bv)) else None
+    | _ -> (
+      match bv_width_of e with
+      | None -> None
+      | Some w ->
+        let stored = Hashtbl.find_opt env.map (Expr.hash e) in
+        let derived =
+          match Expr.view e with
+          | Binop (Ty_bitv w, Add, a, b) when w > 0 -> (
+            match (eval_iv env a, eval_iv env b) with
+            | Some ia, Some ib ->
+              let u_lo, u_hi =
+                let hi = Z.add ia.u_hi ib.u_hi in
+                if Z.lt hi (full_of w) then (Z.add ia.u_lo ib.u_lo, hi)
+                else (Z.zero, u_max w)
+              in
+              let s_lo, s_hi =
+                let lo = Z.add ia.s_lo ib.s_lo and hi = Z.add ia.s_hi ib.s_hi in
+                if Z.geq lo (s_min w) && Z.leq hi (s_max w) then (lo, hi)
+                else (s_min w, s_max w)
+              in
+              tighten { w; u_lo; u_hi; s_lo; s_hi; neq = [] }
+            | _ -> None )
+          | Binop (Ty_bitv w, Sub, a, b) when w > 0 -> (
+            match (eval_iv env a, eval_iv env b) with
+            | Some ia, Some ib ->
+              let u_lo, u_hi =
+                if Z.geq ia.u_lo ib.u_hi then
+                  (Z.sub ia.u_lo ib.u_hi, Z.sub ia.u_hi ib.u_lo)
+                else (Z.zero, u_max w)
+              in
+              let s_lo, s_hi =
+                let lo = Z.sub ia.s_lo ib.s_hi and hi = Z.sub ia.s_hi ib.s_lo in
+                if Z.geq lo (s_min w) && Z.leq hi (s_max w) then (lo, hi)
+                else (s_min w, s_max w)
+              in
+              tighten { w; u_lo; u_hi; s_lo; s_hi; neq = [] }
+            | _ -> None )
+          | Binop (Ty_bitv w, And, a, b) when w > 0 -> (
+            match (eval_iv env a, eval_iv env b) with
+            | Some ia, Some ib ->
+              let hi = Z.min ia.u_hi ib.u_hi in
+              tighten
+                { w; u_lo = Z.zero; u_hi = hi; s_lo = s_min w; s_hi = s_max w; neq = [] }
+            | _ -> None )
+          | Binop (Ty_bitv w, (ShrL | Bvlshr), a, { node = Val (Bitv k); _ })
+            when w > 0 -> (
+            let kv = Bitvector.view k in
+            let shift =
+              match Expr.view e with
+              | Binop (_, ShrL, _, _) -> Z.to_int (Z.erem kv (Z.of_int w))
+              | _ -> if Z.geq kv (Z.of_int w) then w else Z.to_int kv
+            in
+            if shift >= w then Some (singleton w Z.zero)
+            else
+              match eval_iv env a with
+              | Some ia ->
+                tighten
+                  { w
+                  ; u_lo = Z.shift_right ia.u_lo shift
+                  ; u_hi = Z.shift_right ia.u_hi shift
+                  ; s_lo = s_min w
+                  ; s_hi = s_max w
+                  ; neq = []
+                  }
+              | None -> None )
+          | Cvtop (Ty_bitv w, Zero_extend _, a) when w > 0 -> (
+            match eval_iv env a with
+            | Some ia ->
+              tighten
+                { w
+                ; u_lo = ia.u_lo
+                ; u_hi = ia.u_hi
+                ; s_lo = s_min w
+                ; s_hi = s_max w
+                ; neq = ia.neq
+                }
+            | None -> None )
+          | Cvtop (Ty_bitv w, Sign_extend _, a) when w > 0 -> (
+            match eval_iv env a with
+            | Some ia ->
+              tighten
+                { w
+                ; u_lo = Z.zero
+                ; u_hi = u_max w
+                ; s_lo = ia.s_lo
+                ; s_hi = ia.s_hi
+                ; neq = []
+                }
+            | None -> None )
+          | Cvtop (Ty_bitv w, OfBool, _) when w > 0 ->
+            tighten
+              { w
+              ; u_lo = Z.zero
+              ; u_hi = Z.one
+              ; s_lo = Z.zero
+              ; s_hi = Z.one
+              ; neq = []
+              }
+          | Extract (a, high, low) -> (
+            let nw = high - low + 1 in
+            if low = 0 then
+              match eval_iv env a with
+              | Some ia when Z.leq ia.u_hi (u_max nw) ->
+                tighten
+                  { w = nw
+                  ; u_lo = ia.u_lo
+                  ; u_hi = ia.u_hi
+                  ; s_lo = s_min nw
+                  ; s_hi = s_max nw
+                  ; neq = []
+                  }
+              | _ -> Some (top nw)
+            else Some (top nw) )
+          | Triop (_, Ite, _, t, f) -> (
+            match (eval_iv env t, eval_iv env f) with
+            | Some it, Some if_ when it.w = if_.w -> Some (join it if_)
+            | _ -> None )
+          | _ -> None
+        in
+        match (stored, derived) with
+        | Some a, Some b -> meet a b
+        | Some a, None -> Some a
+        | None, Some b -> Some b
+        | None, None -> Some (top w) )
+
+  let refine_relop env (op : Ty.Relop.t) (a : Expr.t) (b : Expr.t) =
+    match (eval_iv env a, eval_iv env b) with
+    | Some ia, Some ib when ia.w = ib.w ->
+      let w = ia.w in
+      let base_a = get_raw env a w in
+      let base_b = get_raw env b w in
+      begin match op with
+      | Eq ->
+        ( match meet ia ib with
+        | None -> env.unsat <- true
+        | Some m ->
+          set_iv env a m;
+          set_iv env b m )
+      | Ne ->
+        if Z.equal ib.u_lo ib.u_hi then
+          let c = ib.u_lo in
+          let neq =
+            if mem_z c base_a.neq || List.length base_a.neq >= 16 then base_a.neq
+            else c :: base_a.neq
+          in
+          set_iv env a { base_a with neq }
+        else if Z.equal ia.u_lo ia.u_hi then
+          let c = ia.u_lo in
+          let neq =
+            if mem_z c base_b.neq || List.length base_b.neq >= 16 then base_b.neq
+            else c :: base_b.neq
+          in
+          set_iv env b { base_b with neq }
+      | LtU ->
+        set_iv env a { base_a with u_hi = Z.min base_a.u_hi (Z.pred ib.u_hi) };
+        set_iv env b { base_b with u_lo = Z.max base_b.u_lo (Z.succ ia.u_lo) }
+      | LeU ->
+        set_iv env a { base_a with u_hi = Z.min base_a.u_hi ib.u_hi };
+        set_iv env b { base_b with u_lo = Z.max base_b.u_lo ia.u_lo }
+      | Lt ->
+        set_iv env a { base_a with s_hi = Z.min base_a.s_hi (Z.pred ib.s_hi) };
+        set_iv env b { base_b with s_lo = Z.max base_b.s_lo (Z.succ ia.s_lo) }
+      | Le ->
+        set_iv env a { base_a with s_hi = Z.min base_a.s_hi ib.s_hi };
+        set_iv env b { base_b with s_lo = Z.max base_b.s_lo ia.s_lo }
+      end
+    | _ -> ()
+
+  let refine_fact env (e : Expr.t) =
+    match Expr.view e with
+    | Val False -> env.unsat <- true
+    | Relop (_, op, a, b) when is_non_fp_expr a && is_non_fp_expr b ->
+      refine_relop env op a b
+    | Unop (Ty_bool, Not, inner) -> (
+      match Expr.view inner with
+      | Relop (_, Eq, a, b) when is_non_fp_expr a && is_non_fp_expr b ->
+        refine_relop env Ne a b
+      | Relop (_, Ne, a, b) when is_non_fp_expr a && is_non_fp_expr b ->
+        refine_relop env Eq a b
+      | Relop (_, Lt, a, b) when is_non_fp_expr a && is_non_fp_expr b ->
+        refine_relop env Le b a
+      | Relop (_, LtU, a, b) when is_non_fp_expr a && is_non_fp_expr b ->
+        refine_relop env LeU b a
+      | Relop (_, Le, a, b) when is_non_fp_expr a && is_non_fp_expr b ->
+        refine_relop env Lt b a
+      | Relop (_, LeU, a, b) when is_non_fp_expr a && is_non_fp_expr b ->
+        refine_relop env LtU b a
+      | _ -> () )
+    | _ -> ()
+
+  type tri =
+    | AlwaysTrue
+    | AlwaysFalse
+    | Unknown
+
+  let rec eval_cond env (e : Expr.t) : tri =
+    match Expr.view e with
+    | Val True -> AlwaysTrue
+    | Val False -> AlwaysFalse
+    | Unop (Ty_bool, Not, a) -> (
+      match eval_cond env a with
+      | AlwaysTrue -> AlwaysFalse
+      | AlwaysFalse -> AlwaysTrue
+      | Unknown -> Unknown )
+    | Binop (Ty_bool, And, a, b) -> (
+      match eval_cond env a with
+      | AlwaysFalse -> AlwaysFalse
+      | AlwaysTrue -> eval_cond env b
+      | Unknown -> (
+        match eval_cond env b with
+        | AlwaysFalse -> AlwaysFalse
+        | _ -> Unknown ) )
+    | Binop (Ty_bool, Or, a, b) -> (
+      match eval_cond env a with
+      | AlwaysTrue -> AlwaysTrue
+      | AlwaysFalse -> eval_cond env b
+      | Unknown -> (
+        match eval_cond env b with
+        | AlwaysTrue -> AlwaysTrue
+        | _ -> Unknown ) )
+    | Relop (_, op, a, b) when is_non_fp_expr a && is_non_fp_expr b -> (
+      match (eval_iv env a, eval_iv env b) with
+      | Some ia, Some ib when ia.w = ib.w -> (
+        match op with
+        | LtU ->
+          if Z.lt ia.u_hi ib.u_lo then AlwaysTrue
+          else if Z.geq ia.u_lo ib.u_hi then AlwaysFalse
+          else Unknown
+        | LeU ->
+          if Z.leq ia.u_hi ib.u_lo then AlwaysTrue
+          else if Z.gt ia.u_lo ib.u_hi then AlwaysFalse
+          else Unknown
+        | Lt ->
+          if Z.lt ia.s_hi ib.s_lo then AlwaysTrue
+          else if Z.geq ia.s_lo ib.s_hi then AlwaysFalse
+          else Unknown
+        | Le ->
+          if Z.leq ia.s_hi ib.s_lo then AlwaysTrue
+          else if Z.gt ia.s_lo ib.s_hi then AlwaysFalse
+          else Unknown
+        | Eq ->
+          if Z.equal ia.u_lo ia.u_hi && Z.equal ib.u_lo ib.u_hi then
+            if Z.equal ia.u_lo ib.u_lo then AlwaysTrue else AlwaysFalse
+          else if Z.lt ia.u_hi ib.u_lo || Z.lt ib.u_hi ia.u_lo then AlwaysFalse
+          else if Z.equal ib.u_lo ib.u_hi && mem_z ib.u_lo ia.neq then
+            AlwaysFalse
+          else if Z.equal ia.u_lo ia.u_hi && mem_z ia.u_lo ib.neq then
+            AlwaysFalse
+          else Unknown
+        | Ne -> (
+          if Z.equal ia.u_lo ia.u_hi && Z.equal ib.u_lo ib.u_hi then
+            if Z.equal ia.u_lo ib.u_lo then AlwaysFalse else AlwaysTrue
+          else if Z.lt ia.u_hi ib.u_lo || Z.lt ib.u_hi ia.u_lo then AlwaysTrue
+          else if Z.equal ib.u_lo ib.u_hi && mem_z ib.u_lo ia.neq then
+            AlwaysTrue
+          else if Z.equal ia.u_lo ia.u_hi && mem_z ia.u_lo ib.neq then
+            AlwaysTrue
+          else Unknown ) )
+      | _ -> Unknown )
+    | _ -> Unknown
+
+  let build_env (pc : Expr.Set.t) : env =
+    let env = create_env () in
+    let facts = flatten_set pc in
+    for _ = 1 to 2 do
+      if not env.unsat then List.iter (refine_fact env) facts
+    done;
+    env
+
+  let check (pc : Expr.Set.t) (cond : Expr.t) :
+    [ `Sat | `Unsat | `Unknown of env ] =
+    let env = build_env pc in
+    if env.unsat then `Unsat
+    else
+      match eval_cond env cond with
+      | AlwaysTrue -> `Sat
+      | AlwaysFalse -> `Unsat
+      | Unknown ->
+        let env2 = copy_env env in
+        let cond_facts = flatten_and cond [] in
+        for _ = 1 to 2 do
+          if not env2.unsat then List.iter (refine_fact env2) cond_facts
+        done;
+        if env2.unsat then `Unsat else `Unknown env2
+end
+
+(* -------------------------------------------------------------------------- *)
+(* S7: Alpha-Renaming Canonical Query Key                                     *)
+(* -------------------------------------------------------------------------- *)
+
+module Alpha = struct
+  let[@inline] combine h v = (h * 33) + v
+
+  (* Symbol-name-independent structural hash *)
+  let rec shape_hash (e : Expr.t) : int =
+    match Expr.view e with
+    | Val v -> combine 1 (Value.hash v)
+    | Ptr { base; offset } -> combine 2 (combine (Bitvector.hash base) (shape_hash offset))
+    | Symbol s -> combine 3 (Ty.hash (Symbol.type_of s))
+    | List es -> List.fold_left (fun h x -> combine h (shape_hash x)) 4 es
+    | App (s, es) ->
+      List.fold_left (fun h x -> combine h (shape_hash x)) (combine 5 (Symbol.hash s)) es
+    | Unop (ty, op, a) ->
+      combine 6 (combine (Ty.hash ty) (combine (Ty.Unop.hash op) (shape_hash a)))
+    | Binop (ty, op, a, b) ->
+      combine 7
+        (combine (Ty.hash ty)
+           (combine (Ty.Binop.hash op) (combine (shape_hash a) (shape_hash b))) )
+    | Triop (ty, op, a, b, c) ->
+      combine 8
+        (combine (Ty.hash ty)
+           (combine (Ty.Triop.hash op)
+              (combine (shape_hash a) (combine (shape_hash b) (shape_hash c))) ) )
+    | Relop (ty, op, a, b) ->
+      combine 9
+        (combine (Ty.hash ty)
+           (combine (Ty.Relop.hash op) (combine (shape_hash a) (shape_hash b))) )
+    | Cvtop (ty, op, a) ->
+      combine 10 (combine (Ty.hash ty) (combine (Ty.Cvtop.hash op) (shape_hash a)))
+    | Naryop (ty, op, es) ->
+      List.fold_left
+        (fun h x -> combine h (shape_hash x))
+        (combine 11 (combine (Ty.hash ty) (Ty.Naryop.hash op)))
+        es
+    | Extract (a, hi, lo) -> combine 12 (combine (shape_hash a) (combine hi lo))
+    | Concat (a, b) -> combine 13 (combine (shape_hash a) (shape_hash b))
+    | Binder (b, vs, body) ->
+      combine 14 (combine (Binder.hash b) (combine (List.length vs) (shape_hash body)))
+
+  let canonicalize_set (query : Expr.Set.t) : Expr.Set.t =
+    let items =
+      Expr.Set.to_list query
+      |> List.map (fun e -> (shape_hash e, e))
+      |> List.sort (fun (h1, e1) (h2, e2) ->
+        let c = Int.compare h1 h2 in
+        if c <> 0 then c else Expr.compare e1 e2 )
+    in
+    let sym_map : (Symbol.t, Symbol.t) Hashtbl.t = Hashtbl.create 16 in
+    let next_id = ref 0 in
+    let rename_sym (s : Symbol.t) : Symbol.t =
+      match Hashtbl.find_opt sym_map s with
+      | Some s' -> s'
+      | None ->
+        let id = !next_id in
+        incr next_id;
+        let s' = Symbol.make_const (Symbol.type_of s) (Fmt.str "__a%d" id) in
+        Hashtbl.replace sym_map s s';
+        s'
+    in
+    let memo : (int, Expr.t) Hashtbl.t = Hashtbl.create 64 in
+    let rec rename_expr (e : Expr.t) : Expr.t =
+      let h = Expr.hash e in
+      match Hashtbl.find_opt memo h with
+      | Some r -> r
+      | None ->
+        let r =
+          match Expr.view e with
+          | Val _ -> e
+          | Symbol s -> Expr.symbol (rename_sym s)
+          | Ptr { base; offset } ->
+            Expr.ptr (Bitvector.to_int32 base) (rename_expr offset)
+          | List es -> Expr.list (List.map rename_expr es)
+          | App (s, es) -> Expr.app s (List.map rename_expr es)
+          | Unop (ty, op, a) -> Expr.raw_unop ty op (rename_expr a)
+          | Binop (ty, op, a, b) ->
+            Expr.raw_binop ty op (rename_expr a) (rename_expr b)
+          | Triop (ty, op, a, b, c) ->
+            Expr.raw_triop ty op (rename_expr a) (rename_expr b) (rename_expr c)
+          | Relop (ty, op, a, b) ->
+            Expr.raw_relop ty op (rename_expr a) (rename_expr b)
+          | Cvtop (ty, op, a) -> Expr.raw_cvtop ty op (rename_expr a)
+          | Naryop (ty, op, es) -> Expr.raw_naryop ty op (List.map rename_expr es)
+          | Extract (a, high, low) ->
+            Expr.raw_extract (rename_expr a) ~high ~low
+          | Concat (a, b) -> Expr.raw_concat (rename_expr a) (rename_expr b)
+          | Binder (b, vs, body) ->
+            Expr.binder b (List.map rename_expr vs) (rename_expr body)
+        in
+        Hashtbl.replace memo h r;
+        r
+    in
+    List.fold_left
+      (fun acc (_, e) -> Expr.Set.add (rename_expr e) acc)
+      Expr.Set.empty items
+end
+
+(* -------------------------------------------------------------------------- *)
+(* S8 / G2: Total Sound Concrete Evaluator, Trivial-Model & Cex-Cache         *)
+(* -------------------------------------------------------------------------- *)
+
+module Concrete_eval = struct
+  let opposite_signed_zeros (v1 : Value.t) (v2 : Value.t) =
+    let is_zero = function
+      | Value.Num (F32 f) ->
+        Prelude.Int32.equal f 0l || Prelude.Int32.equal f Prelude.Int32.min_int
+      | Value.Num (F64 f) ->
+        Prelude.Int64.equal f 0L || Prelude.Int64.equal f Prelude.Int64.min_int
+      | _ -> false
+    in
+    let is_neg = function
+      | Value.Num (F32 f) -> Prelude.Int32.compare f 0l < 0
+      | Value.Num (F64 f) -> Prelude.Int64.compare f 0L < 0
+      | _ -> false
+    in
+    is_zero v1 && is_zero v2 && not (Bool.equal (is_neg v1) (is_neg v2))
+
+  let default_val_of_ty (ty : Ty.t) (seed : int) : Value.t option =
+    match ty with
+    | Ty_bool -> Some (if seed land 1 = 0 then Value.False else Value.True)
+    | Ty_bitv w when w > 0 ->
+      let z =
+        match seed with
+        | 0 -> Z.zero
+        | 1 -> Z.one
+        | 2 -> Z.minus_one
+        | n -> Z.of_int n
+      in
+      Some (Value.Bitv (Bitvector.make z w))
+    | Ty_int -> Some (Value.Int (Z.of_int seed))
+    | Ty_real -> Some (Value.Real (Float.of_int seed))
+    | Ty_fp 32 ->
+      let f =
+        match seed with
+        | 0 -> 0l
+        | 1 -> Prelude.Int32.bits_of_float 1.0
+        | 2 -> Prelude.Int32.bits_of_float (-1.0)
+        | n -> Prelude.Int32.bits_of_float (Float.of_int n)
+      in
+      Some (Value.Num (F32 f))
+    | Ty_fp 64 ->
+      let f =
+        match seed with
+        | 0 -> 0L
+        | 1 -> Prelude.Int64.bits_of_float 1.0
+        | 2 -> Prelude.Int64.bits_of_float (-1.0)
+        | n -> Prelude.Int64.bits_of_float (Float.of_int n)
+      in
+      Some (Value.Num (F64 f))
+    | _ -> None
+
+  let eval_expr (lookup : Symbol.t -> Value.t option) (e : Expr.t) :
+    Value.t option =
+    let memo : (int, Value.t option) Hashtbl.t = Hashtbl.create 64 in
+    let rec go (e : Expr.t) : Value.t option =
+      let h = Expr.hash e in
+      match Hashtbl.find_opt memo h with
+      | Some r -> r
+      | None ->
+        let r =
+          try
+            match Expr.view e with
+            | Val v -> Some v
+            | Symbol s -> lookup s
+            | Ptr _ | Binder _ | App _ | List _ -> None
+            | Unop (ty, op, a) -> (
+              match op with
+              | Regexp_loop _ | Regexp_star | Regexp_plus | Regexp_opt
+              | Regexp_comp | Array_const ->
+                None
+              | _ -> (
+                match go a with
+                | Some va -> Some (Eval.unop ty op va)
+                | None -> None ) )
+            | Binop (Ty_bool, And, a, b) -> (
+              match go a with
+              | Some Value.False -> Some Value.False
+              | Some Value.True -> go b
+              | _ -> None )
+            | Binop (Ty_bool, Or, a, b) -> (
+              match go a with
+              | Some Value.True -> Some Value.True
+              | Some Value.False -> go b
+              | _ -> None )
+            | Binop (ty, op, a, b) -> (
+              match op with
+              | String_in_re | Regexp_range | Select -> None
+              | _ -> (
+                match (go a, go b) with
+                | Some va, Some vb -> (
+                  match op with
+                  | (Fp_min | Fp_max) when opposite_signed_zeros va vb -> None
+                  | _ -> Some (Eval.binop ty op va vb) )
+                | _ -> None ) )
+            | Triop (ty, Ite, c, t, f) -> (
+              match go c with
+              | Some Value.True -> go t
+              | Some Value.False -> go f
+              | _ ->
+                let _ = ty in
+                None )
+            | Triop (_, _, _, _, _) -> None
+            | Relop (ty, op, a, b) -> (
+              match (go a, go b) with
+              | Some va, Some vb -> (
+                match (va, vb) with
+                | Value.Array _, _ | _, Value.Array _ -> None
+                | _ ->
+                  Some (if Eval.relop ty op va vb then Value.True else Value.False) )
+              | _ -> None )
+            | Cvtop (ty, op, a) -> (
+              match op with
+              | String_to_re -> None
+              | _ -> (
+                match go a with
+                | Some va -> Some (Eval.cvtop ty op va)
+                | None -> None ) )
+            | Naryop (ty, op, es) -> (
+              let rec eval_all acc = function
+                | [] -> Some (List.rev acc)
+                | x :: xs -> (
+                  match go x with
+                  | Some v -> eval_all (v :: acc) xs
+                  | None -> None )
+              in
+              match eval_all [] es with
+              | Some vs -> Some (Eval.naryop ty op vs)
+              | None -> None )
+            | Extract (a, high, low) -> (
+              match go a with
+              | Some (Value.Bitv bv) ->
+                Some (Value.Bitv (Bitvector.extract bv ~high ~low))
+              | _ -> None )
+            | Concat (a, b) -> (
+              match (go a, go b) with
+              | Some (Value.Bitv va), Some (Value.Bitv vb) ->
+                Some (Value.Bitv (Bitvector.concat va vb))
+              | _ -> None )
+          with _ -> None
+        in
+        Hashtbl.replace memo h r;
+        r
+    in
+    go e
+
+  let satisfies_query (lookup : Symbol.t -> Value.t option)
+    (query : Expr.Set.t) : bool =
+    Expr.Set.for_all
+      (fun e ->
+        match eval_expr lookup e with Some Value.True -> true | _ -> false )
+      query
+
+  (* G2: Ring buffer of recent concrete SAT models *)
+  let cex_ring_cap = 8
+
+  let cex_ring : Smtml.Model.t option array = Array.make cex_ring_cap None
+
+  let cex_pos = ref 0
+
+  let cex_mutex = Mutex.create ()
+
+  let record_model (m : Smtml.Model.t) =
+    if Hashtbl.length m > 0 then
+      Mutex.protect cex_mutex (fun () ->
+        cex_ring.(!cex_pos) <- Some m;
+        cex_pos := (!cex_pos + 1) mod cex_ring_cap )
+
+  let try_cex_cache (query : Expr.Set.t) : bool =
+    let syms = Expr.Set.get_symbols query in
+    let snapshot =
+      Mutex.protect cex_mutex (fun () -> Array.copy cex_ring)
+    in
+    let rec try_idx i =
+      if i >= cex_ring_cap then false
+      else
+        let idx = (!cex_pos - 1 - i + (cex_ring_cap * 2)) mod cex_ring_cap in
+        match snapshot.(idx) with
+        | None -> try_idx (i + 1)
+        | Some m ->
+          let overlaps =
+            match syms with
+            | [] -> true
+            | _ -> List.exists (fun s -> Hashtbl.mem m s) syms
+          in
+          if not overlaps then try_idx (i + 1)
+          else
+            let lookup s =
+              match Smtml.Model.evaluate m s with
+              | Some v -> Some v
+              | None -> default_val_of_ty (Symbol.type_of s) 0
+            in
+            if satisfies_query lookup query then true else try_idx (i + 1)
+    in
+    try_idx 0
+
+  (* Extract quick symbol -> literal hints from query equalities *)
+  let extract_hints (query : Expr.Set.t) : (Symbol.t, Value.t) Hashtbl.t =
+    let tbl = Hashtbl.create 16 in
+    let add_eq e =
+      match Expr.view e with
+      | Relop (_, Eq, { node = Symbol s; _ }, { node = Val v; _ })
+      | Relop (_, Eq, { node = Val v; _ }, { node = Symbol s; _ }) ->
+        Hashtbl.replace tbl s v
+      | _ -> ()
+    in
+    List.iter add_eq (flatten_set query);
+    tbl
+
+  (* Pick a value inside interval iv avoiding neq holes *)
+  let pick_from_iv (iv : Interval_domain.iv) (variant : int) : Value.t =
+    let w = iv.w in
+    let pick_z =
+      match variant with
+      | 0 -> iv.u_lo
+      | 1 -> iv.u_hi
+      | 2 -> Z.div (Z.add iv.u_lo iv.u_hi) (Z.of_int 2)
+      | k ->
+        let span = Z.succ (Z.sub iv.u_hi iv.u_lo) in
+        if Z.leq span Z.one then iv.u_lo
+        else
+          let step = Z.erem (Z.of_int (k * 2654435761)) span in
+          Z.add iv.u_lo step
+    in
+    let rec avoid z tries =
+      if tries <= 0 || not (Interval_domain.mem_z z iv.neq) then z
+      else
+        let next = if Z.lt z iv.u_hi then Z.succ z else iv.u_lo in
+        avoid next (tries - 1)
+    in
+    Value.Bitv (Bitvector.make (avoid pick_z 8) w)
+
+  let try_trivial_models ?(iv_env : Interval_domain.env option)
+    (query : Expr.Set.t) : Smtml.Model.t option =
+    let hints = extract_hints query in
+    let syms = Expr.Set.get_symbols query in
+    let mk_model lookup =
+      let m = Hashtbl.create (max 4 (List.length syms)) in
+      List.iter
+        (fun s ->
+          match lookup s with Some v -> Hashtbl.replace m s v | None -> () )
+        syms;
+      m
+    in
+    (* Candidate 0: hints + interval lower bound / zero *)
+    let try_variant variant =
+      let lookup s =
+        match Hashtbl.find_opt hints s with
+        | Some v when variant < 4 -> Some v
+        | _ -> (
+          match iv_env with
+          | Some env -> (
+            match
+              Hashtbl.find_opt env.Interval_domain.map (Expr.hash (Expr.symbol s))
+            with
+            | Some iv -> Some (pick_from_iv iv variant)
+            | None -> default_val_of_ty (Symbol.type_of s) variant )
+          | None -> default_val_of_ty (Symbol.type_of s) variant )
+      in
+      if satisfies_query lookup query then Some (mk_model lookup) else None
+    in
+    let try_recent_perturbations () =
+      match
+        Mutex.protect cex_mutex (fun () ->
+          let idx = (!cex_pos - 1 + cex_ring_cap) mod cex_ring_cap in
+          cex_ring.(idx) )
+      with
+      | None -> None
+      | Some m ->
+        let deltas =
+          [| 1; -1; 2; 4; 8; 16; 32; 64; 128; 256 |]
+        in
+        let rec try_sym = function
+          | [] -> None
+          | target_s :: rest -> (
+            match Smtml.Model.evaluate m target_s with
+            | Some (Value.Bitv bv) ->
+              let w = Bitvector.numbits bv in
+              let base = Bitvector.view bv in
+              let rec try_d i =
+                if i >= Array.length deltas then try_sym rest
+                else
+                  let d = deltas.(i) in
+                  let v' =
+                    if d < 0 then Value.Bitv (Bitvector.make (Z.pred base) w)
+                    else Value.Bitv (Bitvector.make (Z.logxor base (Z.of_int d)) w)
+                  in
+                  let lookup s =
+                    if Symbol.equal s target_s then Some v'
+                    else
+                      match Smtml.Model.evaluate m s with
+                      | Some v -> Some v
+                      | None -> default_val_of_ty (Symbol.type_of s) 0
+                  in
+                  if satisfies_query lookup query then Some (mk_model lookup)
+                  else try_d (i + 1)
+              in
+              try_d 0
+            | _ -> try_sym rest )
+        in
+        if List.length syms <= 4 then try_sym syms else None
+    in
+    let seeds = [ 0; 1; 2; 7; 42 ] in
+    let rec loop = function
+      | [] -> try_recent_perturbations ()
+      | v :: vs -> (
+        match try_variant v with
+        | Some m -> Some m
+        | None -> loop vs )
+    in
+    loop seeds
+end
+
+(* -------------------------------------------------------------------------- *)
+(* S7: Proper 65536-entry Exact & Alpha SAT Caches                            *)
+(* -------------------------------------------------------------------------- *)
+
+module Query_cache = struct
+  type sat_res = [ `Sat | `Unsat | `Unknown ]
+
+  module FastSetKey = struct
+    type t = Expr.Set.t
+
+    let equal = Expr.Set.equal
+
+    (* Tree-shape-independent hash over sorted hash-cons tags (fixes
+       Smt.ml v0.32.0's Expr.Set.hash = Hashtbl.hash on AVL trees). *)
+    let hash s = Expr.Set.fold (fun e h -> (h * 65599) + Expr.hash e) s 0
+  end
+
+  module FastTbl = Hashtbl.Make (FastSetKey)
+
+  let stock_cache : sat_res Cache.Strong.t = Cache.Strong.create 64
+
+  let max_entries = 65536
+
+  let big_cache : sat_res FastTbl.t = FastTbl.create 4096
+
+  let alpha_cache : sat_res FastTbl.t = FastTbl.create 4096
+
+  let big_hits = Atomic.make 0
+
+  let big_misses = Atomic.make 0
+
+  let mutex = Mutex.create ()
+
+  let fast_find tbl k =
+    match FastTbl.find_opt tbl k with
+    | Some _ as v ->
+      Atomic.incr big_hits;
+      v
+    | None ->
+      Atomic.incr big_misses;
+      None
+
+  let fast_store tbl k v =
+    if FastTbl.length tbl >= max_entries then FastTbl.clear tbl;
+    FastTbl.replace tbl k v
+
+  let lookup_exact pc cond =
+    if Config.opt_no_cache then None
+    else
+      let query = Expr.Set.add cond pc in
+      Mutex.protect mutex (fun () ->
+        if Config.opt_cache then
+          match fast_find big_cache query with
+          | Some sat ->
+            Stats.incr Stats.exact_cache_hits;
+            Some sat
+          | None -> (
+            let neg_query = Expr.Set.add (negate_bool cond) pc in
+            match FastTbl.find_opt big_cache neg_query with
+            | Some `Unsat ->
+              Stats.incr Stats.neg_unsat_hits;
+              Some `Sat
+            | None | Some _ -> None )
+        else
+          match Cache.Strong.find_opt stock_cache query with
+          | Some sat ->
+            Stats.incr Stats.exact_cache_hits;
+            Some sat
+          | None -> (
+            let neg_query = Expr.Set.add (negate_bool cond) pc in
+            match Cache.Strong.find_opt stock_cache neg_query with
+            | Some `Unsat ->
+              Stats.incr Stats.neg_unsat_hits;
+              Some `Sat
+            | None | Some _ -> None ) )
+
+  let store_exact pc cond sat =
+    if not Config.opt_no_cache then
+      let query = Expr.Set.add cond pc in
+      Mutex.protect mutex (fun () ->
+        if Config.opt_cache then fast_store big_cache query sat
+        else Cache.Strong.add stock_cache query sat )
+
+  let lookup_alpha pc cond =
+    if not Config.opt_alpha_cache then None
+    else
+      let query = Alpha.canonicalize_set (Expr.Set.add cond pc) in
+      Mutex.protect mutex (fun () ->
+        match FastTbl.find_opt alpha_cache query with
+        | Some sat ->
+          Stats.incr Stats.alpha_cache_hits;
+          Some sat
+        | None -> (
+          let neg_query =
+            Alpha.canonicalize_set (Expr.Set.add (negate_bool cond) pc)
+          in
+          match FastTbl.find_opt alpha_cache neg_query with
+          | Some `Unsat ->
+            Stats.incr Stats.neg_unsat_hits;
+            Some `Sat
+          | None | Some _ -> None ) )
+
+  let store_alpha pc cond sat =
+    if Config.opt_alpha_cache then
+      let query = Alpha.canonicalize_set (Expr.Set.add cond pc) in
+      Mutex.protect mutex (fun () -> fast_store alpha_cache query sat)
+
+  let cache_stats () =
+    Mutex.protect mutex (fun () ->
+      if Config.opt_cache then (Atomic.get big_hits, Atomic.get big_misses)
+      else (Cache.Strong.hits stock_cache, Cache.Strong.misses stock_cache) )
+end

@@ -142,6 +142,7 @@
   symbol_scope
   share
   solver
+  solver_opt
   struct_intf
   symbolic_array
   symbolic_boolean
