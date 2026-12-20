@@ -129,6 +129,7 @@
   model
   multicore
   origin
+  owi_path_condition
   parse
   prio
   priority_queue

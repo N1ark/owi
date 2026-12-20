@@ -13,7 +13,7 @@ val model_of_set :
   -> [ `Unsat | `Unknown | `Model of Smtml.Model.t ]
 
 val model_of_path_condition :
-  path_condition:Symex.Path_condition.t -> Smtml.Model.t option
+  path_condition:Owi_path_condition.t -> Smtml.Model.t option
 
 val empty_stats : Smtml.Statistics.t
 

@@ -146,7 +146,7 @@ let model_of_path_condition ~path_condition : Smtml.Model.t Option.t =
   let (S (solver_module, s)) = get_current () in
   let module Solver = (val solver_module) in
   try
-    let sub_conditions = Symex.Path_condition.to_list path_condition in
+    let sub_conditions = Owi_path_condition.to_list path_condition in
     let models =
       List.map
         (fun pc ->

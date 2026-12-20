@@ -5,7 +5,7 @@
 type t =
   { num_symbols : int
   ; symbol_scopes : Symbol_scope.t
-  ; pc : Symex.Path_condition.t
+  ; pc : Owi_path_condition.t
       (** Breadcrumbs represent the list of choices that were made so far. They
           identify one given symbolic execution trace. *)
   ; breadcrumbs : int list
@@ -18,7 +18,7 @@ type t =
 let init () =
   let num_symbols = 0 in
   let symbol_scopes = Symbol_scope.empty in
-  let pc = Symex.Path_condition.empty in
+  let pc = Owi_path_condition.empty in
   let breadcrumbs = [] in
   let labels = [] in
   let bench_stats = Benchmark.empty_stats () in
@@ -41,7 +41,7 @@ let add_symbol s t =
   { t with symbol_scopes; num_symbols }
 
 let add_already_checked_condition_to_pc c t =
-  let pc = Symex.Path_condition.add_checked_sat_condition c t.pc in
+  let pc = Owi_path_condition.add_checked_sat_condition c t.pc in
   { t with pc }
 
 let add_breadcrumb crumb t =

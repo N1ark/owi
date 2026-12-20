@@ -18,7 +18,7 @@ let add_already_checked_condition_to_pc (condition : Symbolic_boolean.t) =
 
 let get_pc () =
   fold_state (fun (state : Thread.t) ->
-    let pc = Symex.Path_condition.to_list state.pc in
+    let pc = Owi_path_condition.to_list state.pc in
     List.fold_left Smtml.Expr.Set.union Smtml.Expr.Set.empty pc )
 
 let add_breadcrumb crumb = map_state (Thread.add_breadcrumb crumb)
@@ -49,7 +49,7 @@ let with_new_symbol ty f =
 
 let check_reachability condition =
   fold_state (fun (state : Thread.t) ->
-    let pc = Symex.Path_condition.slice_on_new_condition condition state.pc in
+    let pc = Owi_path_condition.slice_on_new_condition condition state.pc in
     Benchmark.handle_time_span state.bench_stats.solver_sat_time @@ fun () ->
     Solver.check pc condition )
 
@@ -127,7 +127,7 @@ let get_model_or_prune symbol =
     fold_state (fun (state : Thread.t) -> (state.pc, state.bench_stats))
   in
   let sat_model =
-    let set = pc |> Symex.Path_condition.slice_on_symbol symbol in
+    let set = pc |> Owi_path_condition.slice_on_symbol symbol in
     let symbol_scopes = Symbol_scope.of_symbol symbol in
     Benchmark.handle_time_span bench_stats.solver_intermediate_model_time
       (fun () -> Solver.model_of_set ~symbol_scopes ~set )

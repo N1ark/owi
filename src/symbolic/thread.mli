@@ -5,7 +5,7 @@
 type t = private
   { num_symbols : int
   ; symbol_scopes : Symbol_scope.t
-  ; pc : Symex.Path_condition.t
+  ; pc : Owi_path_condition.t
       (** Breadcrumbs represent the list of choices that were made so far. They
           identify one given symbolic execution trace. *)
   ; breadcrumbs : int list
