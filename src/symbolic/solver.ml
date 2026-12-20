@@ -123,6 +123,7 @@ let check pc condition =
                   let (S (solver_module, s)) = get_current () in
                   let module Solver = (val solver_module) in
                   Stats.incr Stats.smt_check_calls;
+                  if Config.opt_reset then Solver.reset s;
                   let sat =
                     Stats.time_smt (fun () -> Solver.check_set s query)
                   in
@@ -151,6 +152,7 @@ let model_of_path_condition ~path_condition : Smtml.Model.t Option.t =
       List.map
         (fun pc ->
           Solver_opt.Stats.incr Solver_opt.Stats.smt_model_calls;
+          if Solver_opt.Config.opt_reset then Solver.reset s;
           match
             Solver_opt.Stats.time_smt (fun () -> Solver.get_sat_model s pc)
           with
@@ -177,6 +179,7 @@ let model_of_set ~symbol_scopes ~set =
   let module Solver = (val solver_module) in
   let symbols = Symbol_scope.only_symbols symbol_scopes in
   Solver_opt.Stats.incr Solver_opt.Stats.smt_model_calls;
+  if Solver_opt.Config.opt_reset then Solver.reset s;
   let res =
     Solver_opt.Stats.time_smt (fun () -> Solver.get_sat_model ~symbols s set)
   in

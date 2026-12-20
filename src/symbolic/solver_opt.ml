@@ -44,6 +44,8 @@ module Config = struct
   let opt_cex_cache =
     (not opt_raw) && env_flag ~default:opt_full "OWI_OPT_CEX_CACHE"
 
+  let opt_reset = env_flag "OWI_OPT_RESET"
+
   let stats_file =
     match Unix.getenv "OWI_STATS_FILE" with
     | exception Not_found -> None
