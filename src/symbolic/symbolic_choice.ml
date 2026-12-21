@@ -67,7 +67,10 @@ let assume_no_check condition = add_already_checked_condition_to_pc condition
 let select_inner ~with_breadcrumbs (condition : Symbolic_boolean.t)
   ~instr_counter_true ~instr_counter_false =
   Solver_opt.Stats.incr Solver_opt.Stats.select_calls;
-  let condition = Smtml.Typed.simplify condition in
+  let condition =
+    if Solver_opt.Config.opt_raw then condition
+    else Smtml.Typed.simplify condition
+  in
   match Smtml.Typed.view condition with
   | Val True ->
     Solver_opt.Stats.incr Solver_opt.Stats.trivially_resolved;
@@ -144,7 +147,9 @@ let get_model_or_prune symbol =
   | `Unknown -> if Solver.was_interrupted () then prune () else assert false
 
 let select_i32 (e : Symbolic_i32.t) : int32 t =
-  let e = Smtml.Typed.simplify e in
+  let e =
+    if Solver_opt.Config.opt_raw then e else Smtml.Typed.simplify e
+  in
   match Smtml.Typed.view e with
   | Val (Bitv bv) when Smtml.Bitvector.numbits bv <= 32 ->
     return (Smtml.Bitvector.to_int32 bv)

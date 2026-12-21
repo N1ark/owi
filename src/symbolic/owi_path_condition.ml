@@ -222,15 +222,18 @@ let empty : t =
   ; ground = Smtml.Expr.Set.empty
   }
 
-let env_flag name =
+let env_flag ?(default = false) name =
   match Unix.getenv name with
-  | exception Not_found -> false
+  | exception Not_found -> default
   | "1" | "true" | "TRUE" | "yes" -> true
-  | _ -> false
+  | "0" | "false" | "FALSE" | "no" | "" -> false
+  | _ -> default
 
-let opt_no_const_prop = env_flag "OWI_OPT_NO_CONST_PROP"
+let opt_raw = env_flag "OWI_OPT_RAW"
 
-let opt_no_coi = env_flag "OWI_OPT_NO_COI"
+let opt_no_const_prop = env_flag ~default:opt_raw "OWI_OPT_NO_CONST_PROP"
+
+let opt_no_coi = env_flag ~default:opt_raw "OWI_OPT_NO_COI"
 
 let rec add_one_equality symbol value (pc : t) : t =
   let equalities = Smtml.Symbol.Map.add symbol value pc.equalities in
@@ -247,7 +250,9 @@ and add_one_constraint (condition : Smtml.Expr.t) (pc : t) : t =
     if opt_no_const_prop then condition
     else Smtml.Expr.inline_symbol_values pc.equalities condition
   in
-  let condition = Smtml.Expr.simplify condition in
+  let condition =
+    if opt_raw then condition else Smtml.Expr.simplify condition
+  in
 
   let pc, shortcut =
     if opt_no_const_prop then (pc, false)
@@ -308,7 +313,11 @@ and add_one_constraint (condition : Smtml.Expr.t) (pc : t) : t =
 
 let add_checked_sat_condition (condition : Smtml.Typed.Bool.t) (pc : t) : t =
   (* we start by splitting the condition ((P & Q) & R) into a set {P; Q; R} before adding each of P, Q and R into the UF data structure, this way we maximize the independence of the PC *)
-  let splitted_condition = Smtml.Typed.Bool.split_conjunctions condition in
+  let splitted_condition =
+    if opt_no_coi then
+      Smtml.Expr.Set.singleton (Smtml.Typed.Unsafe.unwrap condition)
+    else Smtml.Typed.Bool.split_conjunctions condition
+  in
   Smtml.Expr.Set.fold add_one_constraint splitted_condition pc
 
 let all_constraints_list (pc : t) =

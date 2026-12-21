@@ -83,68 +83,96 @@ let check pc condition =
         match after_eq with
         | `Done sat -> sat
         | `Cont cond2 -> (
-          (* 5. S4a Sound fixed-width BV interval + hole domain *)
-          let after_iv =
-            if Config.opt_interval then
-              match Interval_domain.check pc cond2 with
+          (* 5. S4c Pairwise disequality / distinct-bucket domain *)
+          let after_ineq =
+            if Config.opt_ineq then
+              match Ineq_domain.check pc cond2 with
               | (`Sat | `Unsat) as r ->
-                Stats.incr Stats.interval_resolved;
+                Stats.incr Stats.ineq_resolved;
                 `Done (store_all r)
-              | `Unknown iv_env -> `Cont (Some iv_env)
-            else `Cont None
+              | `Unknown -> `Cont
+            else `Cont
           in
-          match after_iv with
+          match after_ineq with
           | `Done sat -> sat
-          | `Cont iv_env -> (
-            (* 6. S7 Alpha-renaming canonical query cache *)
-            match Query_cache.lookup_alpha pc orig_cond with
-            | Some sat ->
-              Query_cache.store_exact pc orig_cond sat;
-              sat
-            | None -> (
-              let query = Smtml.Expr.Set.add cond2 pc in
-              (* 7. G2 Cex-cache concrete model evaluation *)
-              if Config.opt_cex_cache && Concrete_eval.try_cex_cache query then begin
-                Stats.incr Stats.cex_cache_hits;
-                store_all `Sat
-              end
-              else
-                (* 8. S8 Trivial / interval-guided concrete model pre-check *)
-                let trivial_hit =
-                  if Config.opt_trivial then
-                    match Concrete_eval.try_trivial_models ?iv_env query with
-                    | Some m ->
-                      if Config.opt_cex_cache then Concrete_eval.record_model m;
-                      Stats.incr Stats.trivial_model_sat;
-                      true
-                    | None -> false
-                  else false
-                in
-                if trivial_hit then store_all `Sat
-                else begin
-                  (* 9. Real SMT solver call *)
-                  let (S (solver_module, s)) = get_current () in
-                  let module Solver = (val solver_module) in
-                  Stats.incr Stats.smt_check_calls;
-                  Stats.maybe_periodic_flush ~force_check_time:true ();
-                  if Config.opt_reset then Solver.reset s;
-                  let sat =
-                    Stats.time_smt (fun () -> Solver.check_set s query)
-                  in
-                  ( match sat with
-                  | `Sat when Config.opt_cex_cache -> (
-                    let symbols = Smtml.Expr.Set.get_symbols query in
-                    if List.length symbols <= 8 then
-                      try
-                        match
-                          Stats.time_smt (fun () -> Solver.model ~symbols s)
-                        with
-                        | Some m -> Concrete_eval.record_model m
-                        | None -> ()
-                      with _ -> () )
-                  | _ -> () );
-                  store_all sat
-                end ) ) ) ) ) )
+          | `Cont -> (
+            (* 6. S4a Sound fixed-width BV interval + hole domain *)
+            let after_iv =
+              if Config.opt_interval then
+                match Interval_domain.check pc cond2 with
+                | (`Sat | `Unsat) as r ->
+                  Stats.incr Stats.interval_resolved;
+                  `Done (store_all r)
+                | `Unknown iv_env -> `Cont (Some iv_env)
+              else `Cont None
+            in
+            match after_iv with
+            | `Done sat -> sat
+            | `Cont iv_env -> (
+              (* 7. S4d Sound 3-valued bitmask Known-Bits domain *)
+              let after_kb =
+                if Config.opt_known_bits then
+                  match Known_bits_domain.check pc cond2 with
+                  | (`Sat | `Unsat) as r ->
+                    Stats.incr Stats.known_bits_resolved;
+                    `Done (store_all r)
+                  | `Simplified c' -> `Cont c'
+                else `Cont cond2
+              in
+              match after_kb with
+              | `Done sat -> sat
+              | `Cont cond3 -> (
+                (* 8. S7 Alpha-renaming canonical query cache *)
+                match Query_cache.lookup_alpha pc orig_cond with
+                | Some sat ->
+                  Query_cache.store_exact pc orig_cond sat;
+                  sat
+                | None -> (
+                  let query = Smtml.Expr.Set.add cond3 pc in
+                  (* 9. G2 Cex-cache concrete model evaluation *)
+                  if Config.opt_cex_cache && Concrete_eval.try_cex_cache query
+                  then begin
+                    Stats.incr Stats.cex_cache_hits;
+                    store_all `Sat
+                  end
+                  else
+                    (* 10. S8 Trivial / interval-guided concrete model pre-check *)
+                    let trivial_hit =
+                      if Config.opt_trivial then
+                        match Concrete_eval.try_trivial_models ?iv_env query with
+                        | Some m ->
+                          if Config.opt_cex_cache then
+                            Concrete_eval.record_model m;
+                          Stats.incr Stats.trivial_model_sat;
+                          true
+                        | None -> false
+                      else false
+                    in
+                    if trivial_hit then store_all `Sat
+                    else begin
+                      (* 11. Real SMT solver call *)
+                      let (S (solver_module, s)) = get_current () in
+                      let module Solver = (val solver_module) in
+                      Stats.incr Stats.smt_check_calls;
+                      Stats.maybe_periodic_flush ~force_check_time:true ();
+                      if Config.opt_reset then Solver.reset s;
+                      let sat =
+                        Stats.time_smt (fun () -> Solver.check_set s query)
+                      in
+                      ( match sat with
+                      | `Sat when Config.opt_cex_cache -> (
+                        let symbols = Smtml.Expr.Set.get_symbols query in
+                        if List.length symbols <= 8 then
+                          try
+                            match
+                              Stats.time_smt (fun () -> Solver.model ~symbols s)
+                            with
+                            | Some m -> Concrete_eval.record_model m
+                            | None -> ()
+                          with _ -> () )
+                      | _ -> () );
+                      store_all sat
+                    end ) ) ) ) ) ) ) )
 
 let model_of_path_condition ~path_condition : Smtml.Model.t Option.t =
   let exception Unknown in
