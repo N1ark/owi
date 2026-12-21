@@ -222,6 +222,16 @@ let empty : t =
   ; ground = Smtml.Expr.Set.empty
   }
 
+let env_flag name =
+  match Unix.getenv name with
+  | exception Not_found -> false
+  | "1" | "true" | "TRUE" | "yes" -> true
+  | _ -> false
+
+let opt_no_const_prop = env_flag "OWI_OPT_NO_CONST_PROP"
+
+let opt_no_coi = env_flag "OWI_OPT_NO_COI"
+
 let rec add_one_equality symbol value (pc : t) : t =
   let equalities = Smtml.Symbol.Map.add symbol value pc.equalities in
   match Union_find.find_and_remove_opt symbol pc.union_find with
@@ -233,29 +243,34 @@ let rec add_one_equality symbol value (pc : t) : t =
 
 and add_one_constraint (condition : Smtml.Expr.t) (pc : t) : t =
   (* we start by simplifying the constraint by substituting already known equalities *)
-  let condition = Smtml.Expr.inline_symbol_values pc.equalities condition in
+  let condition =
+    if opt_no_const_prop then condition
+    else Smtml.Expr.inline_symbol_values pc.equalities condition
+  in
   let condition = Smtml.Expr.simplify condition in
 
   let pc, shortcut =
-    match Smtml.Expr.view condition with
-    (* if the condition is of the form e1 = e2 *)
-    | Relop (_, Smtml.Ty.Relop.Eq, e1, e2) ->
-      begin match (Smtml.Expr.view e1, Smtml.Expr.view e2) with
-      (* it has the form: symbol = value *)
-      | Smtml.Expr.Symbol symbol, Val value | Val value, Symbol symbol ->
-        begin match Smtml.Symbol.Map.find_opt symbol pc.equalities with
-        | None ->
-          (* we don't have an equality for s=v so we add it *)
-          (add_one_equality symbol value pc, true)
-        | Some value' ->
-          (* that would mean the PC is unsat which is illegal! *)
-          assert (Smtml.Eval.relop symbol.ty Eq value value');
-          (* we discovered an already known equality, nothing to do *)
-          (pc, true)
+    if opt_no_const_prop then (pc, false)
+    else
+      match Smtml.Expr.view condition with
+      (* if the condition is of the form e1 = e2 *)
+      | Relop (_, Smtml.Ty.Relop.Eq, e1, e2) ->
+        begin match (Smtml.Expr.view e1, Smtml.Expr.view e2) with
+        (* it has the form: symbol = value *)
+        | Smtml.Expr.Symbol symbol, Val value | Val value, Symbol symbol ->
+          begin match Smtml.Symbol.Map.find_opt symbol pc.equalities with
+          | None ->
+            (* we don't have an equality for s=v so we add it *)
+            (add_one_equality symbol value pc, true)
+          | Some value' ->
+            (* that would mean the PC is unsat which is illegal! *)
+            assert (Smtml.Eval.relop symbol.ty Eq value value');
+            (* we discovered an already known equality, nothing to do *)
+            (pc, true)
+          end
+        | _ -> (pc, false)
         end
       | _ -> (pc, false)
-      end
-    | _ -> (pc, false)
   in
 
   if shortcut then pc
@@ -296,7 +311,7 @@ let add_checked_sat_condition (condition : Smtml.Typed.Bool.t) (pc : t) : t =
   let splitted_condition = Smtml.Typed.Bool.split_conjunctions condition in
   Smtml.Expr.Set.fold add_one_constraint splitted_condition pc
 
-let to_list (pc : t) =
+let all_constraints_list (pc : t) =
   let uf = Union_find.explode pc.union_find in
   let uf = if Smtml.Expr.Set.is_empty pc.ground then uf else pc.ground :: uf in
   (* add equalities too *)
@@ -309,6 +324,16 @@ let to_list (pc : t) =
       in
       eq :: acc )
     pc.equalities uf
+
+let full_pc_set (pc : t) : Smtml.Expr.Set.t =
+  List.fold_left Smtml.Expr.Set.union Smtml.Expr.Set.empty
+    (all_constraints_list pc)
+
+let to_list (pc : t) =
+  if opt_no_coi then
+    let all = full_pc_set pc in
+    if Smtml.Expr.Set.is_empty all then [] else [ all ]
+  else all_constraints_list pc
 
 let slice_on_symbol_only (sym : Smtml.Symbol.t) (pc : t) : Smtml.Expr.Set.t =
   match Union_find.find_opt sym pc.union_find with
@@ -324,18 +349,22 @@ let slice_on_symbol_only (sym : Smtml.Symbol.t) (pc : t) : Smtml.Expr.Set.t =
     | None -> Smtml.Expr.Set.empty )
 
 let slice_on_symbol (sym : Smtml.Symbol.t) (pc : t) : Smtml.Expr.Set.t =
-  let base = slice_on_symbol_only sym pc in
-  if Smtml.Expr.Set.is_empty pc.ground then base
-  else Smtml.Expr.Set.union base pc.ground
+  if opt_no_coi then full_pc_set pc
+  else
+    let base = slice_on_symbol_only sym pc in
+    if Smtml.Expr.Set.is_empty pc.ground then base
+    else Smtml.Expr.Set.union base pc.ground
 
 let slice_on_new_condition (c : Smtml.Typed.Bool.t) (pc : t) : Smtml.Expr.Set.t
     =
-  let symbols = Smtml.Typed.get_symbols [ c ] in
-  List.fold_left
-    (fun set symbol ->
-      let slice = slice_on_symbol_only symbol pc in
-      Smtml.Expr.Set.union set slice )
-    pc.ground symbols
+  if opt_no_coi then full_pc_set pc
+  else
+    let symbols = Smtml.Typed.get_symbols [ c ] in
+    List.fold_left
+      (fun set symbol ->
+        let slice = slice_on_symbol_only symbol pc in
+        Smtml.Expr.Set.union set slice )
+      pc.ground symbols
 
 let get_known_equalities (pc : t) : Smtml.Value.t Smtml.Symbol.Map.t =
   pc.equalities

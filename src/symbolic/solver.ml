@@ -43,12 +43,13 @@ let check pc condition =
     Query_cache.store_alpha pc orig_cond sat;
     sat
   in
-  (* 1. Trivially constant condition *)
-  match Smtml.Expr.view orig_cond with
-  | Val True ->
+  (* 1. Trivially constant condition (gated behind OWI_OPT_TRIVIAL; absent in
+     upstream Owi's Solver.check) *)
+  match (Config.opt_trivial, Smtml.Expr.view orig_cond) with
+  | true, Val True ->
     Stats.incr Stats.trivially_resolved;
     `Sat
-  | Val False ->
+  | true, Val False ->
     Stats.incr Stats.trivially_resolved;
     `Unsat
   | _ -> (
