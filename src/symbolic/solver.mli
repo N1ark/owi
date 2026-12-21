@@ -24,4 +24,6 @@ val pp_stats : Smtml.Statistics.t Fmt.t
 val get_all_stats :
   wait_for_all_domains:(Unit.t -> Unit.t) -> Smtml.Statistics.t
 
+val interrupt_all : unit -> unit
+
 val was_interrupted : unit -> bool

@@ -22,6 +22,8 @@ module Config = struct
 
   let opt_no_cache = opt_raw || env_flag "OWI_OPT_NO_CACHE"
 
+  let opt_no_stock_cache = env_flag "OWI_OPT_NO_STOCK_CACHE"
+
   let opt_full = (not opt_raw) && env_flag "OWI_OPT_FULL"
 
   let opt_cache =
@@ -82,6 +84,30 @@ module Stats = struct
 
   let smt_time_ns = Atomic.make 0L
 
+  let wall_counter : Mtime_clock.counter ref = ref (Mtime_clock.counter ())
+
+  let path_count_ref : int Atomic.t option ref = ref None
+
+  let on_interrupt : (unit -> unit) ref = ref (fun () -> ())
+
+  let dumped_final = Atomic.make false
+
+  let at_exit_installed = Atomic.make false
+
+  let tmp_seq = Atomic.make 0
+
+  let last_flush_ns = Atomic.make 0L
+
+  let periodic_counter = Atomic.make 0
+
+  let active_smt = Atomic.make 0
+
+  let active_smt_start_ns = Atomic.make 0L
+
+  let flush_interval_ns = 250_000_000L
+
+  let flush_query_stride = 256
+
   let[@inline] incr r = Atomic.incr r
 
   let add_smt_ns ns =
@@ -94,11 +120,16 @@ module Stats = struct
 
   let time_smt f =
     let c = Mtime_clock.counter () in
+    let now_ns = Mtime.Span.to_uint64_ns (Mtime_clock.count !wall_counter) in
+    Atomic.incr active_smt;
+    Atomic.set active_smt_start_ns now_ns;
     Fun.protect f ~finally:(fun () ->
+      Atomic.decr active_smt;
+      Atomic.set active_smt_start_ns 0L;
       let span = Mtime_clock.count c in
       add_smt_ns (Mtime.Span.to_uint64_ns span) )
 
-  let dump ~total_time_s ~path_count =
+  let write_atomic ~total_time_s ~path_count ~include_inflight_smt =
     match Config.stats_file with
     | None -> ()
     | Some path ->
@@ -113,9 +144,22 @@ module Stats = struct
       let smt_chk = Atomic.get smt_check_calls in
       let smt_mod = Atomic.get smt_model_calls in
       let smt_calls = smt_chk + smt_mod in
-      let smt_time_s =
-        Prelude.Int64.to_float (Atomic.get smt_time_ns) /. 1_000_000_000.0
+      let base_smt_ns = Atomic.get smt_time_ns in
+      let smt_ns =
+        if include_inflight_smt && Atomic.get active_smt = 1 then
+          let start_ns = Atomic.get active_smt_start_ns in
+          let now_ns =
+            Mtime.Span.to_uint64_ns (Mtime_clock.count !wall_counter)
+          in
+          if
+            Prelude.Int64.compare start_ns 0L > 0
+            && Prelude.Int64.compare now_ns start_ns > 0
+          then
+            Prelude.Int64.add base_smt_ns (Prelude.Int64.sub now_ns start_ns)
+          else base_smt_ns
+        else base_smt_ns
       in
+      let smt_time_s = Prelude.Int64.to_float smt_ns /. 1_000_000_000.0 in
       let json =
         `Assoc
           [ ("select_calls", `Int (Atomic.get select_calls))
@@ -139,7 +183,71 @@ module Stats = struct
           ; ("path_count", `Int path_count)
           ]
       in
-      Yojson.Basic.to_file path json
+      let seq = Atomic.fetch_and_add tmp_seq 1 in
+      let tmp = Fmt.str "%s.tmp.%d.%d" path (Unix.getpid ()) seq in
+      let payload = Yojson.Basic.to_string json in
+      Out_channel.with_open_bin tmp (fun oc ->
+        Out_channel.output_string oc payload;
+        Out_channel.flush oc );
+      Unix.rename tmp path
+
+  let dump ~total_time_s ~path_count =
+    write_atomic ~total_time_s ~path_count ~include_inflight_smt:false;
+    Atomic.set dumped_final true
+
+  let dump_current () =
+    match Config.stats_file with
+    | None -> ()
+    | Some _ ->
+      let total_time_s =
+        Prelude.Int64.to_float
+          (Mtime.Span.to_uint64_ns (Mtime_clock.count !wall_counter))
+        /. 1_000_000_000.0
+      in
+      let path_count =
+        match !path_count_ref with Some r -> Atomic.get r | None -> 0
+      in
+      ( try write_atomic ~total_time_s ~path_count ~include_inflight_smt:true
+        with _ -> () )
+
+  let maybe_periodic_flush ?(force_check_time = false) () =
+    match Config.stats_file with
+    | None -> ()
+    | Some _ ->
+      let n = Atomic.fetch_and_add periodic_counter 1 in
+      if force_check_time || n land (flush_query_stride - 1) = 0 then begin
+        let now_ns =
+          Mtime.Span.to_uint64_ns (Mtime_clock.count !wall_counter)
+        in
+        let prev = Atomic.get last_flush_ns in
+        if
+          Prelude.Int64.compare (Prelude.Int64.sub now_ns prev) flush_interval_ns
+          >= 0
+        then
+          if Atomic.compare_and_set last_flush_ns prev now_ns then
+            dump_current ()
+      end
+
+  let init ~wall_counter:wc ~path_count ~on_interrupt:oi =
+    wall_counter := wc;
+    path_count_ref := Some path_count;
+    on_interrupt := oi;
+    Atomic.set dumped_final false;
+    Atomic.set last_flush_ns 0L;
+    match Config.stats_file with
+    | None -> ()
+    | Some _ ->
+      let handle exit_code _sig =
+        (try !on_interrupt () with _ -> ());
+        dump_current ();
+        Atomic.set dumped_final true;
+        exit exit_code
+      in
+      Sys.set_signal Sys.sigterm (Sys.Signal_handle (handle 143));
+      Sys.set_signal Sys.sigint (Sys.Signal_handle (handle 130));
+      if Atomic.compare_and_set at_exit_installed false true then
+        at_exit (fun () ->
+          if not (Atomic.get dumped_final) then dump_current () )
 end
 
 (* -------------------------------------------------------------------------- *)
@@ -1409,6 +1517,7 @@ module Query_cache = struct
 
   let lookup_exact pc cond =
     if Config.opt_no_cache then None
+    else if (not Config.opt_cache) && Config.opt_no_stock_cache then None
     else
       let query = Expr.Set.add cond pc in
       Mutex.protect mutex (fun () ->
@@ -1438,7 +1547,7 @@ module Query_cache = struct
             | None | Some _ -> None ) )
 
   let store_exact pc cond sat =
-    if not Config.opt_no_cache then
+    if (not Config.opt_no_cache) && (Config.opt_cache || not Config.opt_no_stock_cache) then
       let query = Expr.Set.add cond pc in
       Mutex.protect mutex (fun () ->
         if Config.opt_cache then fast_store big_cache query sat
@@ -1471,5 +1580,6 @@ module Query_cache = struct
   let cache_stats () =
     Mutex.protect mutex (fun () ->
       if Config.opt_cache then (Atomic.get big_hits, Atomic.get big_misses)
+      else if Config.opt_no_stock_cache then (0, 0)
       else (Cache.Strong.hits stock_cache, Cache.Strong.misses stock_cache) )
 end

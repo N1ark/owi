@@ -18,7 +18,8 @@ let fresh solver_ty () =
   let module Batch = Smtml.Solver.Batch (Mapping) in
   let solver_inst = Batch.create ~logic:QF_BVFP () in
   let solver = S ((module Batch), solver_inst) in
-  if Log.is_bench_enabled () then add_solver solver;
+  if Log.is_bench_enabled () || Option.is_some Solver_opt.Config.stats_file then
+    add_solver solver;
   solver
 
 let solver_to_use = ref None
@@ -35,6 +36,7 @@ let[@inline] get_current () = Domain.DLS.get dls_key
 let check pc condition =
   let open Solver_opt in
   Stats.incr Stats.check_sat_calls;
+  Stats.maybe_periodic_flush ();
   let orig_cond = Smtml.Typed.Unsafe.unwrap condition in
   let store_all sat =
     Query_cache.store_exact pc orig_cond sat;
@@ -123,6 +125,7 @@ let check pc condition =
                   let (S (solver_module, s)) = get_current () in
                   let module Solver = (val solver_module) in
                   Stats.incr Stats.smt_check_calls;
+                  Stats.maybe_periodic_flush ~force_check_time:true ();
                   if Config.opt_reset then Solver.reset s;
                   let sat =
                     Stats.time_smt (fun () -> Solver.check_set s query)
@@ -152,6 +155,7 @@ let model_of_path_condition ~path_condition : Smtml.Model.t Option.t =
       List.map
         (fun pc ->
           Solver_opt.Stats.incr Solver_opt.Stats.smt_model_calls;
+          Solver_opt.Stats.maybe_periodic_flush ~force_check_time:true ();
           if Solver_opt.Config.opt_reset then Solver.reset s;
           match
             Solver_opt.Stats.time_smt (fun () -> Solver.get_sat_model s pc)
@@ -179,6 +183,7 @@ let model_of_set ~symbol_scopes ~set =
   let module Solver = (val solver_module) in
   let symbols = Symbol_scope.only_symbols symbol_scopes in
   Solver_opt.Stats.incr Solver_opt.Stats.smt_model_calls;
+  Solver_opt.Stats.maybe_periodic_flush ~force_check_time:true ();
   if Solver_opt.Config.opt_reset then Solver.reset s;
   let res =
     Solver_opt.Stats.time_smt (fun () -> Solver.get_sat_model ~symbols s set)

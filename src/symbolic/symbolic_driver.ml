@@ -58,6 +58,8 @@ let run ~exploration_strategy ~workers ~no_worker_isolation ~no_stop_at_failure
   (* A timeout is not a bug: it means the exploration is incomplete. *)
   let timed_out = Atomic.make false in
   let wall_counter = Mtime_clock.counter () in
+  Solver_opt.Stats.init ~wall_counter ~path_count
+    ~on_interrupt:Solver.interrupt_all;
   let time_before = (Unix.times ()).tms_utime in
   let module Scheduler =
     ( val Symbolic_parameters.Exploration_strategy.to_work_ds_module ~seed
